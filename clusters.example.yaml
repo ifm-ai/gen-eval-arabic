@@ -1,0 +1,46 @@
+# Slurm cluster profiles, selected with `eval.py --sbatch --cluster <name>`.
+#
+# Profile keys:
+#   gpus_per_node  (required) GPUs on each node; a job needs Ray when --gpu-per-job is larger.
+#                  0 = CPU-only (eval_litellm.py): no --gres, CPUs/memory come from `sbatch`
+#   cpus_per_gpu   --cpus-per-task = GPUs used per node x this, capped to the node's CPUs
+#   mem_per_gpu    passed as --mem-per-gpu (e.g. <memory>); without it some clusters give a job
+#                  the whole node's memory, so only one job fits per node
+#   max_nodes      default for --max-nodes: the cap on nodes your jobs may use at once
+#   setup          shell lines run at the start of every job (module load, source a venv, ...)
+#   env            variables exported in every job; values are shell-expanded
+#   ray_env        variables passed only to Ray workers (multi-node jobs); values are shell-expanded
+#   sbatch         any sbatch option as `option: value` (`true` -> bare flag, e.g. `exclusive: true`).
+#                  Two keys are handled by the pipeline and turned into one --nodelist:
+#                    allowed_nodes  only these nodes are used (hostlist, e.g. "<node-[01-10]>")
+#                    exclude        these nodes are never used
+#                  Set by the pipeline, so not allowed here: nodes, ntasks, gres, gpus*,
+#                  cpus-per-gpu, job-name, output, error, wrap, parsable, nodelist.
+#
+# Options from `--sbatch-args` (native sbatch syntax) override the profile's `sbatch` values.
+
+#
+# Setup: copy this file to clusters.yaml (gitignored) and replace every <placeholder>.
+
+clusters:
+  <gpu-cluster-name>:
+    gpus_per_node: <gpus-per-node>
+    cpus_per_gpu: <cpus-per-gpu>
+    mem_per_gpu: <memory-per-gpu>
+    # max_nodes: <max-nodes>
+    # setup: []
+    # env: {}
+    # ray_env: {}
+    sbatch:
+      account: <your-account>
+      partition: <your-gpu-partition>
+      time: "<D-HH:MM:SS>"
+
+  <cpu-cluster-name>:   # CPU-only (eval_litellm.py)
+    gpus_per_node: 0
+    sbatch:
+      account: <your-account>
+      partition: <your-cpu-partition>
+      cpus-per-task: <cpus-per-task>
+      mem: <memory>
+      time: "<D-HH:MM:SS>"

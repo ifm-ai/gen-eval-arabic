@@ -52,7 +52,7 @@ This pipeline has three main stages:
 python eval.py --base --instruct --think
 
 # Run one explicit base checkpoint on selected tasks
-python eval.py --base /jais3/checkpoints/k2v3-4B --tasks hellaswag mmlu
+python eval.py --base <path/to/checkpoint> --tasks hellaswag mmlu
 
 # Run all default instruct checkpoints on Arabic tasks only
 python eval.py --instruct --tasks arabic
@@ -63,8 +63,11 @@ python eval.py --think --tasks english
 # Smoke test with a small sample limit
 python eval.py --instruct google/gemma-4-E2B-it --tasks gsm8k-zeroshot --limit 10
 
-# Submit jobs with sbatch; --num-jobs controls how many sbatch jobs are created
-python eval.py --base --instruct --think --tasks all --sbatch --num-jobs 4 --gpu-per-job 1
+# Submit jobs with sbatch on a cluster profile from clusters.yaml (see "Running on Slurm")
+python eval.py --instruct --tasks all --results-path <dir> --sbatch --cluster <gpu-cluster-name> --gpu-per-job 1
+
+# Check the commands first: write them to a file, run/submit nothing
+python eval.py --instruct --tasks all --results-path <dir> --sbatch --cluster <gpu-cluster-name> --dry-run
 ```
 
 Important note: if you run `python eval.py` with no `--base`, `--instruct`, or `--think`, no checkpoints are selected. Passing a flag with no values, like `--base`, means "use the default checkpoints for this type."
@@ -79,6 +82,68 @@ sample counts, as it does for BLEU. The required packages (`sacrebleu` and
 tokenizer model on first use. Use `--override` to rerun tasks with existing results
 and obtain the new metrics.
 
+## Running on Slurm
+
+With `--sbatch`, `eval.py` submits one job per (checkpoint, group of tasks sharing harness, model args and generation args), or one job per (checkpoint, task) with `--task-per-job`. All cluster-specific settings live in a profile in `clusters.yaml`, selected with `--cluster <name>` (required with `--sbatch`, there is no default). `clusters.yaml` is gitignored; create it from the template:
+
+```bash
+cp clusters.example.yaml clusters.yaml   # replace every <placeholder> with your cluster's values
+```
+
+A profile looks like this:
+
+```yaml
+clusters:
+  <cluster-name>:
+    gpus_per_node: <gpus>     # required
+    cpus_per_gpu: <cpus>      # --cpus-per-task = GPUs used per node x this, capped to the node's CPUs
+    mem_per_gpu: <memory>     # --mem-per-gpu; without it some clusters give a job the whole node's memory
+    max_nodes: <n>            # default for --max-nodes
+    setup: []                 # shell lines run at the start of every job
+    env: {}                   # variables exported in every job (shell-expanded)
+    ray_env: {}               # variables passed only to Ray workers (shell-expanded)
+    sbatch:                   # any sbatch option; `true` means a bare flag
+      account: <your-account>
+      partition: <your-partition>
+      time: "<D-HH:MM:SS>"
+      allowed_nodes: "<node-[01-10]>"   # only these nodes are used
+      exclude: "<node-03>"              # these nodes are never used
+```
+
+- **Extra sbatch options:** `--sbatch-args="--time=04:00:00 --qos=normal"` takes native sbatch syntax and overrides the profile's `sbatch` values. Pass it with `=` so the leading `--` isn't read as an `eval.py` flag.
+- **Set by the pipeline, can't be passed:** `nodes`, `ntasks`, `gres`, `gpus*`, `cpus-per-gpu`, `job-name`, `output`, `error`, `wrap`, `parsable`, `nodelist`. `cpus-per-task` and the memory options can be overridden; an explicit `cpus-per-task` larger than the node's CPUs is an error.
+- **GPUs and Ray:** a job uses `--gpu-per-job` GPUs. If that is more than `gpus_per_node`, the job spans `ceil(gpu_per_job / gpus_per_node)` nodes and runs vLLM through Ray (`srun` + `ray symmetric-run`); otherwise it runs on one node without Ray. The GPUs must split evenly over the nodes (e.g. 16 or 12 GPUs on 8-GPU nodes, but not 9).
+- **Node selection:** the candidate nodes are `(allowed_nodes or the partition's nodes) - exclude`, sorted. `--max-nodes N` (or the profile's `max_nodes`) keeps only the first N, so all your jobs share those N nodes and extra jobs queue, also across runs with the same settings. Runs with different node settings don't share the cap. The choices become a single `--nodelist`; if nothing restricts it, Slurm picks any node.
+- **Skipping:** finished tasks are skipped (unless `--override`), and so are jobs whose name is already running or pending in `squeue --me`, so rerunning the same command is safe.
+- **Failed submissions** are logged and the remaining jobs are still submitted, with a summary at the end; `--fail-on-error` stops at the first failure.
+- **Dry run:** `--dry-run` builds everything but runs and submits nothing. The commands are written to `dry_run_<timestamp>.sh` in `--sbatch-log-path` (with `--sbatch`) or `--results-path` (local runs); no results or log folders are created.
+
+## API Models (LiteLLM)
+
+`eval_litellm.py` evaluates hosted models (OpenAI, Anthropic, Gemini, Azure, ...) through lm-eval's `litellm-chat-completions` backend. It uses no GPU, so it runs locally or as CPU-only Slurm jobs.
+
+```bash
+cp api_keys.example.yaml api_keys.yaml   # fill in your keys; api_keys.yaml is gitignored
+
+# local, tasks one after another
+python eval_litellm.py --models openai/gpt-5.6-luna anthropic/claude-haiku-4-5-20251001 \
+    --tasks ifeval aradice_culture_gen --credentials-path api_keys.yaml --results-path results/
+
+# one CPU-only Slurm job per model (add --task-per-job for one job per task)
+python eval_litellm.py --models gemini/gemini-3.8-flash --tasks all \
+    --credentials-path api_keys.yaml --results-path results/ --sbatch --cluster <cpu-cluster-name>
+```
+
+- **Models:** any LiteLLM model id with its provider prefix; there is no model list to update. Results go to `<results-path>/<name after the last />`.
+- **Credentials:** `--credentials-path` is a flat YAML mapping exported as environment variables before anything runs. Local commands and sbatch jobs inherit them, so keys never appear in a command, a dry-run file or a log (a profile with `export: NONE` is rejected for this reason).
+- **Jobs:** a model's tasks run one after another in one job; a failed task doesn't stop the next ones, and the job exits with an error if any task failed. `--task-per-job` submits one job per task. Only `lm_eval` tasks run; others are skipped with a warning.
+- **Cache:** on by default. Each task caches its responses in `<results>/<model>/cache/<task>`, so a rerun after a failure doesn't send the requests that already succeeded. `--no-cache` turns it off.
+- **Generation:** defaults are `temperature=1, reasoning_effort=none` (`LITELLM_GEN_ARGS` in `configs.py`). Keys in `--gen-args` replace them, and an empty value drops one (`--gen-args 'reasoning_effort='`). `max_gen_toks` is the task's budget capped at `LITELLM_MAX_GEN_TOKS` (32768), because providers reject budgets above the model's output limit; `--max-gen-toks` sets it explicitly.
+- **Requests:** `--num-concurrent` (50), `--max-retries` (2) and `--timeout` (300 s) apply to every task.
+- **OpenAI:** for `openai/` models the job sets `LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=true`, which makes LiteLLM use OpenAI's Responses API. Put `LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES: "false"` in the credentials file to use Chat Completions instead.
+- **Slurm and dry runs** work as in `eval.py` (`--cluster`, `--sbatch-args`, `--max-nodes`, `--dry-run`). A profile with `gpus_per_node: 0` requests no GPUs; set its CPUs and memory with `cpus-per-task` and `mem` in its `sbatch` options (see `<cpu-cluster-name>` in `clusters.example.yaml`).
+- **Requires** the `litellm` package in the environment (`pip install "litellm>=1.60,<1.85"`).
+
 ## Run the Judge
 
 `judge_vllm.py` is the LLM-as-a-judge stage. It reads model output folders created by `eval.py`, loads `samples_*.jsonl`, keeps only task/subset names ending in `_gen`, builds judge prompts from each sample, runs the judge model with vLLM structured JSON output, writes judge sample files under a `judge__[JUDGE_MODEL_NAME]` subfolder, and writes a judge-enriched `results_*.json` file with updated `acc,none` scores.
@@ -87,7 +152,7 @@ Run the judge for one or more model result folders:
 
 ```bash
 python judge_vllm.py \
-  --results-path /jais3/eval/results/some_model_folder \
+  --results-path <results-dir>/some_model_folder \
   --judge-model-name google/gemma-4-E2B-it \
   --batch-size 16384 \
   --judge-params seed=42,max_tokens=8192,temperature=0
@@ -112,20 +177,20 @@ Merge one or more explicit model folders:
 
 ```bash
 python merge_results.py \
-  --model-results-path /jais3/eval/results/model_a /jais3/eval/results/model_b
+  --model-results-path <results-dir>/model_a <results-dir>/model_b
 ```
 
 Merge all immediate model folders under a results root:
 
 ```bash
-python merge_results.py --results-path /jais3/eval/results
+python merge_results.py --results-path <results-dir>
 ```
 
 By default, `merge_results.py` ignores judge result files from other judges and keeps judge result files whose stem contains the configured judge name from `configs.py`. Override that selection with:
 
 ```bash
 python merge_results.py \
-  --results-path /jais3/eval/results \
+  --results-path <results-dir> \
   --judge-name gemma-4-E2B-it
 ```
 
@@ -173,6 +238,8 @@ with `acc,none` = mean/10 so dashboards stay on a 0-1 scale. All three route to
 
 `eval.py` is the evaluation entry point. It parses CLI arguments, asks `helpers.py` what should run, then runs the commands locally or submits them with `sbatch`.
 
+`eval_litellm.py` is the entry point for API models. It reuses the task, command and Slurm helpers, but builds LiteLLM commands and runs without GPUs.
+
 `judge_vllm.py` is the judge entry point. It reads the sample files written by `lm-eval`, builds judge prompts using `configs.py`, runs the judge model with vLLM, saves judge sample outputs, and writes judge-scored `results_*.json` files.
 
 `judge.sh` is a convenience Slurm wrapper for `judge_vllm.py`. It batches model result folders under a root directory and submits one sbatch job per batch.
@@ -204,24 +271,28 @@ Main arguments:
 | `--instruct` | Instruct checkpoints to evaluate. Use `--instruct` alone for all default instruct checkpoints. |
 | `--think` | Thinking checkpoints to evaluate. Use `--think` alone for all default thinking checkpoints. |
 | `--tasks` | Tasks to run. Supports `all`, `english`, `arabic`, `coding`, or task names like `mmlu gsm8k`. |
+| `--include-path` | Extra directory of task YAMLs. Used to find `--tasks` and passed to lm-eval as `--include_path` (mt-eval tasks ignore it). |
 | `--results-path` | Where result folders are written. Default comes from `configs.py`. |
-| `--local-benchmark-path` | Directory where `lm-eval` runs. Default comes from `configs.py`. |
-| `--sbatch` | Submit jobs with Slurm instead of running directly. |
-| `--num-jobs` | With `--sbatch`, number of sbatch jobs to submit in parallel. |
-| `--gpu-per-job` | With `--sbatch`, number of GPUs requested by each job. |
-| `--jobname` | Slurm job name. |
+| `--sbatch` | Submit jobs with Slurm instead of running directly (requires `--cluster`). |
+| `--cluster` | Cluster profile from `clusters.yaml`. |
+| `--sbatch-args` | Extra sbatch options in native syntax, e.g. `--sbatch-args="--time=04:00:00"`. |
+| `--gpu-per-job` | GPUs per evaluation; with `--sbatch`, more than the profile's `gpus_per_node` means a multi-node Ray job. |
+| `--max-nodes` | Cap on the nodes your jobs may use at once (default: the profile's `max_nodes`). |
+| `--task-per-job` | One job per (checkpoint, task) instead of per task group. |
+| `--job-name-prefix` | Prefix of the Slurm job names. |
 | `--sbatch-log-path` | Directory for Slurm logs. |
 | `--sbatch-wait-time` | Seconds to wait between Slurm submissions. |
+| `--dry-run` | Write the commands to a file instead of running or submitting them. |
 | `--limit` | Limit number of samples per task, useful for testing. |
 | `--seed` | Evaluation seed. |
 | `--batch-size` | Batch size passed to `lm-eval`. |
-| `--default-max-model-length` | Max model length cap. Helpers may lower it based on `config.json`. |
+| `--max-gen-toks` | Max generation tokens per request. Defaults to the task budget in `configs.py`; the harness clamps it to the context window minus the prompt. |
+| `--max-model-len` | Fix vLLM's context window. If omitted, lm-eval tasks use vLLM auto-fit (`-1`): the native window if its KV cache fits in GPU memory, otherwise the largest window that fits. mt-eval tasks keep the native window. |
 | `--temperature` | Generation temperature. |
 | `--dtype` | vLLM dtype. |
 | `--attention-backend` | vLLM attention backend. |
 | `--gpu-mem-utilization` | vLLM GPU memory utilization. |
 | `--thinking-closing-tags` | Tags used to stop/remove thinking traces for thinking models. |
-| `--hf-hub-cache-path` | HuggingFace cache path used to inspect model configs. |
 | `--lm-eval-verbosity` | Logging level for `lm-eval`. |
 | `--override` | Defined, but currently not used by `eval.py`. |
 
@@ -231,18 +302,18 @@ Main arguments:
 
 What it contains:
 
-- Pipeline defaults: seed, temperature, dtype, max tokens, batch size, GPU memory use, result paths, benchmark path, HF cache path, and sbatch log settings.
-- Task maps: `EN_TASKS` and `AR_TASKS`. Each task maps to the checkpoint types that can run it: `base`, `instruct`, and/or `think`.
+- Pipeline defaults: seed, temperature, dtype, max tokens, batch size, GPU memory use, result paths, benchmark path, HF cache path, and sbatch log settings and the path to `clusters.yaml`.
+- Task lists: `EN_TASKS` and `AR_TASKS`. Each is a plain list of task names; every task runs for every checkpoint, and the evaluation mode (`instruct` or `think`) comes from the checkpoint type.
 - Default checkpoint sets: `DEFAULT_BASE_CHECKPOINTS`, `DEFAULT_INSTRUCT_CHECKPOINTS`, and `DEFAULT_THINK_CHECKPOINTS`.
 - `BLACKLIST_CHECKPOINTS`: checkpoints skipped before evaluation.
 - Judge settings: `JUDGE_PREFIX`, `JUDGE_NAME`, `JUDGE_PARAMS`, `JUDGE_BATCH_SIZE`, `JudgeOutputSchema`, and `build_judge_prompt`.
 
 How to add something:
 
-- Add a benchmark: add it to `EN_TASKS` or `AR_TASKS`, with the checkpoint types it supports. Example: `"new_task": ["base", "instruct"]`. If it needs the multi-turn harness instead of lm-eval, also add it to `TASK_TO_HARNESS` and implement it as an `mt_eval` task module.
+- Add a benchmark: add its name to `EN_TASKS` or `AR_TASKS`. Example: `"new_task",`. If it needs the multi-turn harness instead of lm-eval, also add it to `TASK_TO_HARNESS` and implement it as an `mt_eval` task module.
 - Add a model: add its local path or HuggingFace ID to the right default set: base, instruct, or think.
 - Disable a model temporarily: add the exact checkpoint path or ID to `BLACKLIST_CHECKPOINTS`.
-- Change default output paths or runtime defaults: edit the constants near the top, like `RESULTS_PATH`, `LOCAL_BENCHMARK_PATH`, `BATCH_SIZE`, or `MAX_TOKENS`.
+- Change default output paths or runtime defaults: edit the constants near the top, like `RESULTS_PATH`, `BATCH_SIZE`, or `MAX_TOKENS`.
 - Change judge behavior: edit the judge constants, `JudgeOutputSchema`, or `build_judge_prompt`.
 
 ## `helpers.py`
@@ -261,8 +332,9 @@ Main functions:
 | `get_gen_args` | `ckpt_type`, `ckpt`, `args` | Builds generation args like temperature and max generation tokens. |
 | `create_lm_eval_cmd` | `tasks`, model args, gen args, template flag, output path | Builds the raw `lm-eval --model vllm ...` command. |
 | `get_evaluation_cmd` | `ckpt_type`, `ckpt`, `task_manager`, `args`, `sbatch` | Builds the full shell command, including env vars and virtualenv activation. |
-| `create_lm_eval_sbatch_cmd` | sbatch settings, `wrap_cmd` | Wraps one or more eval commands in an `sbatch` command. |
-| `get_max_model_length` | `ckpt_path`, default max length, HF cache path | Reads `config.json` when available and caps the max length safely. |
+| `slurm.resolve_slurm_config` | `args` | Loads the `--cluster` profile and resolves the job layout (nodes, GPUs per node, Ray), sbatch options and node list. |
+| `slurm.create_sbatch_cmd` | Slurm config, job name, log path, `wrap_cmd` | Wraps one eval command in an `sbatch` command. |
+| `resolve_max_gen_toks` / `resolve_max_model_len` | task budget, `args` | Resolve the generation budget and the optional vLLM context-window override. |
 
 How to add or change helper behavior:
 

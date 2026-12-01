@@ -5,24 +5,67 @@ import re
 import json
 import shlex
 from pathlib import Path
+from datetime import datetime
 from collections import defaultdict
 from lm_eval.tasks.manager import Kind
 from fnmatch import fnmatch, fnmatchcase
 
 from configs import *
 from logger import logger
+from slurm import RAY_ENV_PREFIX
 
 
 def set_environment_variables(args):
     logger.info("Setting environment variables...")
+    repo_root = Path(__file__).resolve().parent
+    harness_paths = ":".join(str(repo_root / name) for name in (
+        "mt-evaluation-harness", "lm-evaluation-harness",
+    ))
     env_variables = [
         'umask 002', # to avoid permission issues
+        f'export PYTHONPATH={shlex.quote(harness_paths)}"${{PYTHONPATH:+:$PYTHONPATH}}"',
         "export HF_ALLOW_CODE_EVAL=1" # to allow code evaluation in HuggingFace models
         ]
     if not args.online_mode:
         logger.info("Running in offline mode to avoid unecessary updates.")
         env_variables.append("export HF_HUB_OFFLINE=1")
+    # cluster profile (sbatch only): setup lines and exported variables
+    slurm_config = getattr(args, "slurm", None)
+    if slurm_config is not None:
+        env_variables.extend(slurm_config.setup)
+        env_variables.extend(
+            f'export {key}="{_escape_double_quotes(value)}"'
+            for key, value in slurm_config.env.items()
+        )
     return ' && '.join(env_variables)
+
+
+def _escape_double_quotes(value):
+    """Escape a value for a double-quoted shell string (keeps $VAR expansion)."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def write_dry_run(args, entries, script="eval.py"):
+    """Write the commands a run would execute/submit to a shell file (--dry-run)."""
+    log_dir = args.sbatch_log_path if args.sbatch else args.results_path
+    log_dir.mkdir(parents=True, exist_ok=True)
+    filepath = log_dir / f"dry_run_{datetime.now():%Y-%m-%dT%H-%M-%S}.sh"
+    mode = f"sbatch (cluster `{args.cluster}`)" if args.sbatch else "local"
+    lines = [
+        "#!/bin/bash",
+        f"# Dry run of {script}, {mode}: {len(entries)} command(s). Nothing was run or submitted.",
+        "",
+    ]
+    for header, command in entries:
+        lines += [f"# {header}", command, ""]
+    filepath.write_text("\n".join(lines))
+    logger.info(f"Dry run: wrote {len(entries)} command(s) to `{filepath}`")
+
+
+def needs_ray(args):
+    """A job needs Ray when it spans more than one node (--gpu-per-job > gpus_per_node)."""
+    slurm_config = getattr(args, "slurm", None)
+    return slurm_config is not None and slurm_config.layout.needs_ray
 
 
 def resolve_checkpoints(checkpoints, default, msg):
@@ -93,7 +136,7 @@ def get_ckpt_results_path(ckpt_type, ckpt, results_root_path):
 
 
 def fix_task_naming(task, all_tasks):
-    all_tasks_map = {k.lower(): k for k in all_tasks.keys()}
+    all_tasks_map = {k.lower(): k for k in all_tasks}
     return all_tasks_map.get(task.lower(), None)
 
 
@@ -110,14 +153,14 @@ def get_task_metadata(task):
         raise ValueError(f"Task `{task}` is not in Arabic or English tasks!")
     # get domain
     domain = "coding" if task in EN_CODING else None
-    task_requested_model_length = TASK_MAX_MODEL_LEN.get(task, DEFAULT_MAX_MODEL_LEN)
+    task_requested_gen_toks = TASK_MAX_GEN_TOKS.get(task, DEFAULT_MAX_GEN_TOKS)
     # check if task is a multiturn task
     if TASK_NUM_TURNS.get(task, 1) > 1:
-        task_requested_model_length *= TASK_NUM_TURNS[task] # adjust for multiturn tasks
+        task_requested_gen_toks *= TASK_NUM_TURNS[task] # adjust for multiturn tasks
     logger.debug(f"\tDomain: {domain}")
     logger.debug(f"\tLanguage: {language}")
-    logger.debug(f"\tTask requested model length: {task_requested_model_length}")
-    return harness, domain, language, task_requested_model_length
+    logger.debug(f"\tTask requested gen toks: {task_requested_gen_toks}")
+    return harness, domain, language, task_requested_gen_toks
 
 
 def get_subtasks(task_manager, task):
@@ -149,13 +192,13 @@ def get_remaining_tasks(
     # if no tasks were provided, use all available tasks
     if tasks == ["all"]:
         logger.info("No tasks were provided, loading `all` available tasks.")
-        tasks = list(EN_TASKS.keys()) + list(AR_TASKS.keys())
+        tasks = EN_TASKS + AR_TASKS
     elif tasks == ["english"]:
         logger.info("Loading all `English` tasks.")
-        tasks = list(EN_TASKS.keys())
+        tasks = list(EN_TASKS)
     elif tasks == ["arabic"]:
         logger.info("Loading all `Arabic` tasks.")
-        tasks = list(AR_TASKS.keys())
+        tasks = list(AR_TASKS)
     else:
         logger.info(f"Loading user-specified tasks: {tasks}")
         if type(tasks) == str:
@@ -163,7 +206,7 @@ def get_remaining_tasks(
     # filter already-evaluated tasks for the given checkpoint
     logger.debug(f"Getting remaining tasks for `{ckpt_type}` checkpoint: `{ckpt}`")
     remaining_tasks = []
-    all_tasks = {**EN_TASKS, **AR_TASKS}
+    all_tasks = EN_TASKS + AR_TASKS
     ckpt_output_samples = list(ckpt_results_path.glob("*.jsonl"))
     for task in tasks:
         # check if task exists
@@ -175,12 +218,6 @@ def get_remaining_tasks(
             continue
         # get the correct task name (case-sensitive)
         task = fix_task_naming(task, all_tasks)
-        # check if task is valid for this checkpoint type
-        if ckpt_type not in all_tasks[task]:
-            logger.error(
-                f"\tTask `{task}` is NOT valid for checkpoint type `{ckpt_type}`, skipping!"
-            )
-            continue
         # check if any of the subtasks of the task group exists already
         subtasks = get_subtasks(task_manager, task)
         present = [
@@ -215,9 +252,11 @@ def get_model_args(ckpt_type, ckpt, model_length, args):
         "seed" : args.seed,
         "gpu_memory_utilization": args.gpu_mem_utilization,
         "tensor_parallel_size": args.gpu_per_job,
-        # "max_model_len": model_length, #! the following argument was added to handle `bbq-8b-mid-3-final` ckpt
         "log_completion_metadata": not args.ignore_completion_metadata,
     }
+    # only override vLLM's context window when explicitly requested
+    if model_length is not None:
+        model_args["max_model_len"] = model_length
 
     # set model arguments for `instruct` models
     if ckpt_type == "instruct":
@@ -273,9 +312,9 @@ def get_model_args(ckpt_type, ckpt, model_length, args):
         }
     
     # handle multi-node evaluation
-    if getattr(args, "num_nodes_per_job", 1) > 1:
+    if needs_ray(args):
         logger.debug(
-            f"\tMulti-node evaluation ({args.num_nodes_per_job} nodes): "
+            f"\tMulti-node evaluation ({args.slurm.layout.nodes} nodes): "
             "using Ray as the distributed executor."
         )
         model_args["distributed_executor_backend"] = "ray"
@@ -318,21 +357,14 @@ def get_model_args(ckpt_type, ckpt, model_length, args):
         model_args["block_size"] = 128
         model_args["language_model_only"] = True
 
-        if args.gpu_per_job > 8:
-            if args.gpu_per_job % 8 != 0:
-                logger.error(
-                    "MiniMax-M3 multi-node needs --gpu-per-job to be a multiple "
-                    f"of 8 (TP=8 per node); got {args.gpu_per_job}."
-                )
-                raise ValueError(
-                    "MiniMax-M3 multi-node needs --gpu-per-job to be a multiple "
-                    f"of 8 (TP=8 per node); got {args.gpu_per_job}"
-                )
-            model_args["tensor_parallel_size"] = 8
-            model_args["pipeline_parallel_size"] = args.gpu_per_job // 8
+        # multi-node: tensor parallelism inside each node, pipeline parallelism across nodes
+        if needs_ray(args):
+            layout = args.slurm.layout
+            model_args["tensor_parallel_size"] = layout.gpus_per_node
+            model_args["pipeline_parallel_size"] = layout.nodes
             logger.debug(
-                "\tMiniMax-M3 multi-node: tensor_parallel_size=8, "
-                f"pipeline_parallel_size={args.gpu_per_job // 8}."
+                f"\tMiniMax-M3 multi-node: tensor_parallel_size={layout.gpus_per_node}, "
+                f"pipeline_parallel_size={layout.nodes}."
             )
     
     if "qwen3.5-397b" in ckpt.lower():
@@ -353,92 +385,26 @@ def get_model_args(ckpt_type, ckpt, model_length, args):
     return json.dumps(model_args)
 
 
-def resolve_max_model_length(ckpt, task_requested_model_length, args):
-    # an explicit --max-model-length wins; otherwise fall back to the
-    # benchmark's requested length (task_requested_model_length).
-    # Either is then capped by the model's possible context length (cfg_len).
-    logger.debug(f"Resolving max model length for `{ckpt}`...")
-    def _read_config_max_length(ckpt_path, hf_hub_cache_path):
-        """Return the max context length from the model's config.json, or None if unavailable."""
-        def _find_keys_recursive(node, keys):
-            """
-            Yield int values for any of `keys` found at any depth in a nested
-            dict/list config.
-            """
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    if k in keys and isinstance(v, (int, float)):
-                        yield int(v)
-                    else:
-                        yield from _find_keys_recursive(v, keys)
-            elif isinstance(node, list):
-                for item in node:
-                    yield from _find_keys_recursive(item, keys)
-                    
-        config_file = None
-        if (ckpt_path / "config.json").is_file():
-            config_file = ckpt_path / "config.json"
-            logger.debug(f"\tFound config.json next to the checkpoint: `{config_file}`.")
-        elif Path(hf_hub_cache_path).is_dir():
-            cache_name = str(ckpt_path).replace("/", "--")
-            snap_dir = Path(hf_hub_cache_path) / f"models--{cache_name}" / "snapshots"
-            if snap_dir.is_dir():
-                subdirs = [p for p in snap_dir.iterdir() if p.is_dir()]
-                if subdirs:
-                    latest = max(subdirs, key=lambda p: p.stat().st_mtime)
-                    candidate = latest / "config.json"
-                    if candidate.is_file():
-                        config_file = candidate
-                        logger.debug(
-                            f"\tFound config.json in the HF cache snapshot: `{config_file}`."
-                        )
+def resolve_max_gen_toks(task_requested_gen_toks, args):
+    # an explicit --max-gen-toks wins; otherwise use the task's budget.
+    # The harness clamps it per request to (context window - prompt length).
+    max_gen_toks = args.max_gen_toks or task_requested_gen_toks
+    logger.debug(f"\tResolved max_gen_toks: {max_gen_toks}.")
+    return max_gen_toks
 
-        if config_file is None:
-            logger.debug(
-                "\tNo config.json found; the model's context length is unknown."
-            )
-            return None
-        try:
-            with config_file.open("r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(
-                f"\tCould not read `{config_file}` ({exc}); "
-                "the model length will not be capped."
-            )
-            return None
 
-        keys = ["max_position_embeddings", "max_sequence_length", "n_positions", "seq_length"]
-        found = list(_find_keys_recursive(cfg, keys))
-        if found:
-            cfg_len = max(found)
-            logger.debug(f"\tConfig reports a max context length of {cfg_len}.")
-            return cfg_len
-        logger.debug(
-            f"\tConfig `{config_file}` has no recognized context-length keys."
-        )
-        return None
-    if args.max_model_length is not None:
-        requested = args.max_model_length
-        logger.debug(f"\tUsing explicit --max-model-length: {requested}.")
-    else:
-        requested = task_requested_model_length
-        logger.debug(f"\tUsing the task-requested model length: {requested}.")
-    cfg_len = _read_config_max_length(Path(ckpt), args.hf_hub_cache_path)
-    if cfg_len is not None and requested > cfg_len:
-        logger.warning(
-            f"\tRequested model length {requested} exceeds the model's "
-            f"context length {cfg_len}; capping to {cfg_len}."
-        )
-        return cfg_len
-    if cfg_len is not None:
-        logger.debug(
-            f"\tResolved max model length: {requested} "
-            f"(within the model context length {cfg_len})."
-        )
-        return requested
-    logger.debug(f"\tResolved max model length: {requested} (uncapped).")
-    return requested
+def resolve_max_model_len(harness, args):
+    # an explicit --max-model-len wins
+    if args.max_model_len is not None:
+        logger.debug(f"\tUsing explicit --max-model-len: {args.max_model_len}.")
+        return args.max_model_len
+    # -1 = vLLM auto-fit: keep the native window if its KV cache fits in memory,
+    # otherwise use the largest window that fits
+    # TODO: mt-eval doesn't handle -1 yet, so it keeps vLLM's native window (None)
+    if harness == DEFAULT_HARNESS:
+        logger.debug("\tUsing vLLM auto-fit for max_model_len (-1).")
+        return -1
+    return None
 
 
 def get_model_hyperparams(
@@ -468,7 +434,8 @@ def get_model_hyperparams(
         )
     
     # get the checkpoint's hyperparams
-    model_hyperparams = profile_hyperparams.get("defaults", {})
+    # copy: updating the YAML's own dict would leak rule values into later tasks
+    model_hyperparams = dict(profile_hyperparams.get("defaults", {}))
     # match the model with the all keys in profile's models
     for modelname_pattern, hyperparams in profile_hyperparams.get("models", {}).items():
         if fnmatchcase(ckpt, modelname_pattern):
@@ -498,7 +465,7 @@ def get_model_hyperparams(
     return model_hyperparams
 
 
-def get_gen_args(ckpt_model_length, model_hyperparams, args):
+def get_gen_args(gen_toks, model_hyperparams, args):
     gen_args = []
     # an explicit --temperature overrides the profile's value
     temperature = args.temperature or model_hyperparams["temperature"]
@@ -516,14 +483,10 @@ def get_gen_args(ckpt_model_length, model_hyperparams, args):
             if key not in ("temperature", "do_sample",):
                 gen_args.append(f"{key}={value}")
 
-    gen_args.append(f"max_gen_toks={ckpt_model_length}")
+    gen_args.append(f"max_gen_toks={gen_toks}")
     logger.debug("\tGeneration args:")
     logger.debug(f"{'\n'.join([f'\t\t- {arg}' for arg in gen_args])}")
     return ','.join(gen_args)
-
-
-def apply_chat_template(ckpt_type, ckpt):
-    return ckpt_type in {"instruct", "think"}
 
 
 def create_scorer_cmds(tasks, output_path):
@@ -554,7 +517,7 @@ def group_tasks_by_hyperparameters(tasks, ckpt_type, ckpt, profile_hyperparams, 
     grouped_tasks = defaultdict(list)
     for task in tasks:
         # get task metadata
-        harness, domain, language, task_requested_model_length = get_task_metadata(task)
+        harness, domain, language, task_requested_gen_toks = get_task_metadata(task)
         # get model hyperparameters from profile
         model_hyperparams = get_model_hyperparams(
             ckpt,
@@ -564,10 +527,11 @@ def group_tasks_by_hyperparameters(tasks, ckpt_type, ckpt, profile_hyperparams, 
             language=language,
         )
         # get model arguments
-        ckpt_model_length = resolve_max_model_length(ckpt, task_requested_model_length, args)
+        ckpt_model_length = resolve_max_model_len(harness, args)
+        ckpt_gen_toks = resolve_max_gen_toks(task_requested_gen_toks, args)
         ckpt_model_args = get_model_args(ckpt_type, ckpt, ckpt_model_length, args)
         # get generation arguments (per-task)
-        ckpt_gen_args = get_gen_args(ckpt_model_length, model_hyperparams, args)
+        ckpt_gen_args = get_gen_args(ckpt_gen_toks, model_hyperparams, args)
         # group tasks by their harness, model arguments, and generation arguments
         grouped_tasks[(harness, ckpt_model_args, ckpt_gen_args)].append(task)
     logger.info(f"\tGrouped remaining tasks into: {len(grouped_tasks)} groups:")
@@ -580,8 +544,8 @@ def create_eval_cmd(
         harness,
         per_model_args,
         per_gen_args,
-        enable_chat_template,
         output_path,
+        model="vllm",
         **kwargs
     ):
     # sanity check, all tasks should have the same harness
@@ -591,17 +555,24 @@ def create_eval_cmd(
     # get the harness command
     cmd = get_harness_cmd(harness)
     # add needed flags to the harness command
+    cmd.extend(["--model", model, "--seed", str(kwargs["seed"])])
+    # the dummy model ignores model/generation args and needs no GPU
+    if model != "dummy":
+        cmd.extend(["--model_args", per_model_args, "--gen_kwargs", per_gen_args])
+    # API models (e.g. LiteLLM) need no device; their concurrency is a model arg
+    if model == "vllm":
+        cmd.extend([
+            "--device", "cuda:0",
+            # hand all requests to vLLM at once so its scheduler batches them
+            # dynamically (lm-eval's default of 1 sends one prompt at a time)
+            "--batch_size", "auto",
+        ])
     cmd.extend([
-        "--model", "vllm",
-        "--seed", str(kwargs["seed"]),
-        "--model_args", per_model_args,
-        "--gen_kwargs", per_gen_args,
         "--tasks", ','.join(tasks),
         "--output_path", str(Path(output_path) / "results.json"),
         "--log_samples",
         "--verbosity", kwargs["lm_eval_verbosity"],
         "--trust_remote_code",
-        "--device", "cuda:0"
         "--confirm_run_unsafe_code",  # necessary for code tasks (e.g. humaneval)
         "--apply_chat_template",
     ])
@@ -609,28 +580,13 @@ def create_eval_cmd(
         cmd.extend(["--limit", str(kwargs["limit"])])
     if kwargs.get("system_instruction") is not None:
         cmd.extend(["--system_instruction", str(kwargs["system_instruction"])])
+    # external task directories (only lm-eval supports --include_path)
+    if kwargs.get("include_path") is not None and harness == "lm_eval":
+        cmd.extend(["--include_path", str(kwargs["include_path"])])
+    # response cache (sqlite), so a rerun doesn't send the same requests again
+    if kwargs.get("use_cache") is not None:
+        cmd.extend(["--use_cache", str(kwargs["use_cache"])])
     return cmd
-
-
-def create_lm_eval_sbatch_cmd(
-        partition, nodes, ntasks, cpus_per_task, gpu, job_name, log_filepath,
-        nodelist, wrap_cmd
-    ):
-    sbatch_cmd = [
-        "sbatch",
-        "--parsable",
-        f"--partition={partition}",
-        f"--nodes={nodes}",
-        f"--ntasks={ntasks}",
-        f"--cpus-per-task={cpus_per_task}",
-        f"--gres={gpu}",
-        f"--job-name={job_name}",
-        f"--output={log_filepath}",
-        f"--error={log_filepath}",
-        f"--nodelist={nodelist}",
-        f"--wrap={wrap_cmd}",
-    ]
-    return sbatch_cmd
 
 
 def filter_checkpoints(checkpoints):
@@ -659,16 +615,16 @@ def get_evaluation_commands(ckpt_type, ckpt, grouped_tasks, args):
             harness=harness,
             per_model_args=model_args,
             per_gen_args=gen_args,
-            enable_chat_template=apply_chat_template(ckpt_type, ckpt),
             output_path=ckpt_results_path,
             seed=args.seed,
             limit=args.limit,
             lm_eval_verbosity=args.lm_eval_verbosity,
-            system_instruction=args.system_instruction
+            system_instruction=args.system_instruction,
+            include_path=args.include_path,
         )
         # check if we need to use Ray for multi-node inference
-        if getattr(args, "num_nodes_per_job", 1) > 1:
-            num_nodes = args.num_nodes_per_job
+        if needs_ray(args):
+            num_nodes = args.slurm.layout.nodes
             ray_setup_dir = shlex.quote(str(Path(__file__).resolve().parent))
             if harness == "lm_eval":
                 python_executable = "python"
@@ -680,20 +636,26 @@ def get_evaluation_commands(ckpt_type, ckpt, grouped_tasks, args):
                 harness_args = harness_eval_cmd[1:]  # Remove only "mt-eval".
             else:
                 raise ValueError(f"Invalid harness: {harness}")
-            # Initialize the Ray job with CUDA's library path before vLLM creates actors.
+            # Initialize the Ray job before vLLM creates actors. Workers get PYTHONPATH
+            # plus the cluster profile's `ray_env`, which reaches the driver as
+            # RAY_ENV_PREFIX-ed variables (shell-expanded on the batch node).
             ray_driver_cmd = [
                 python_executable,
                 "-c",
                 (
                     "import os, sys, ray, runpy; "
-                    'ray.init(address=os.environ["RAY_ADDRESS"], runtime_env={"env_vars": '
-                    '{"PYTHONPATH": os.environ["PYTHONPATH"], '
-                    '"LD_PRELOAD": "/cm/shared/apps/cuda/12.8/lib64/libcudart.so.12"'
-                    ' + (" " + os.environ["LD_PRELOAD"] if os.environ.get("LD_PRELOAD") else "")}}); '
+                    f"prefix = {RAY_ENV_PREFIX!r}; "
+                    'env_vars = {"PYTHONPATH": os.environ["PYTHONPATH"], '
+                    "**{k[len(prefix):]: v for k, v in os.environ.items() if k.startswith(prefix)}}; "
+                    'ray.init(address=os.environ["RAY_ADDRESS"], runtime_env={"env_vars": env_vars}); '
                     + run_harness
                 ),
                 *harness_args,
             ]
+            ray_env_assignments = ''.join(
+                f'{RAY_ENV_PREFIX}{key}="{_escape_double_quotes(value)}" '
+                for key, value in args.slurm.ray_env.items()
+            )
             harness_cmd = (
                 'ray_head_node=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1) && '
                 # Avoid cross-session collisions when multiple jobs share a
@@ -710,6 +672,7 @@ def get_evaluation_commands(ckpt_type, ckpt, grouped_tasks, args):
                 'RAY_gcs_server_request_timeout_seconds=600 '
                 f'PYTHONPATH={ray_setup_dir}"${{PYTHONPATH:+:$PYTHONPATH}}" '
                 'VLLM_WORKER_MULTIPROC_METHOD=spawn '
+                f'{ray_env_assignments}'
                 'ray symmetric-run '
                 '--address "$ray_address" '
                 f'--min-nodes={num_nodes} '
@@ -729,7 +692,7 @@ def get_evaluation_commands(ckpt_type, ckpt, grouped_tasks, args):
             f"( {eval_cmd}; exit_code=$?; "
             f"if [ $exit_code -eq 0 ]; then "
             f"echo '=== Finished `{tasks}` using `{harness}` harness ==='; "
-            f"else echo '=== FAILED `{tasks}` using `{harness}` harness (exit $exit_code) ==='; fi; "
+            f"else echo '=== FAILED `{tasks}` using `{harness}` harness (exit '\"$exit_code\"') ==='; fi; "
             f"exit $exit_code )"
         )
         commands.append(wrapped_eval_cmd)

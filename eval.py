@@ -1,25 +1,75 @@
-import re
 import yaml
-import time
-import math
 import subprocess
 from pathlib import Path
-# from collections import Counter
 from argparse import ArgumentParser
 from lm_eval.tasks import TaskManager
 
 from helpers import *
 from configs import *
-# from m4_helpers import *
+from slurm import (
+    create_sbatch_cmd, get_active_slurm_job_names, resolve_slurm_config, submit_sbatch_jobs,
+)
 from logger import logger
 
 
+def run_dummy(args, task_manager):
+    """Run the requested tasks once with lm-eval's dummy model (no checkpoints, no GPU)."""
+    logger.info("========================================================")
+    logger.info("Dummy run: evaluating the requested tasks with lm-eval's `dummy` model")
+    logger.info("========================================================")
+    results_path = args.results_path / "dummy"
+    if not args.dry_run:
+        results_path.mkdir(parents=True, exist_ok=True)
+    logger.info(f"Results will be saved to: `{results_path}`")
+    # always rerun: a dummy run is a smoke test, not a result to resume
+    tasks = get_remaining_tasks(
+        "dummy", "dummy", task_manager, args.tasks, results_path, override=True
+    )
+    lm_eval_tasks = []
+    for task in tasks:
+        harness = TASK_TO_HARNESS.get(task, DEFAULT_HARNESS)
+        if harness != DEFAULT_HARNESS:
+            logger.warning(
+                f"Skipping `{task}`: dummy runs are not implemented for the "
+                f"`{harness}` harness."
+            )
+            continue
+        lm_eval_tasks.append(task)
+    if not lm_eval_tasks:
+        logger.error("No tasks left to run in dummy mode!")
+        return
+    eval_cmd = create_eval_cmd(
+        tasks=lm_eval_tasks,
+        harness=DEFAULT_HARNESS,
+        per_model_args=None,
+        per_gen_args=None,
+        output_path=results_path,
+        model="dummy",
+        seed=args.seed,
+        limit=args.limit,
+        lm_eval_verbosity=args.lm_eval_verbosity,
+        system_instruction=args.system_instruction,
+        include_path=args.include_path,
+    )
+    eval_command = ' && '.join([set_environment_variables(args), shlex.join(eval_cmd)])
+    logger.debug(f"\n# Run the following command in your terminal:\n{eval_command}\n")
+    if args.dry_run:
+        return write_dry_run(args, [(f"dummy run, tasks={lm_eval_tasks}", eval_command)])
+    try:
+        subprocess.run(eval_command, check=True, shell=True)
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Dummy run failed: {e}")
+        if args.fail_on_error:
+            raise e
 
 
 def main(args):
     # get lm-evaluation-harness task manager
     logger.info("Loading lm-evaluation-harness task manager...")
-    task_manager = TaskManager()
+    task_manager = TaskManager(include_path=args.include_path)
+    # dummy mode: one local run over the requested tasks, no checkpoints
+    if args.dummy:
+        return run_dummy(args, task_manager)
     # load hyperparams.yaml found in same folder
     logger.info("Loading hyperparams.yaml...")
     hyperparams_yaml_filepath = Path(__file__).parent / "hyperparams.yaml"
@@ -48,7 +98,9 @@ def main(args):
     # get command to export environment variables
     export_env_variable_cmd = set_environment_variables(args)
 
-    sbatch_jobs = [] # used only when --sbatch is passed
+    sbatch_jobs = [] # (header, sbatch command), used only when --sbatch is passed
+    dry_run_entries = [] # (header, command) in order, written to a file with --dry-run
+    active_job_names = None # queried once from squeue, on the first sbatch job
     for ckpt_type, ckpt in checkpoints:
         logger.info(f"========================================================")
         logger.info(f"Evaluating `{ckpt_type}` checkpoint: `{ckpt}`")
@@ -57,7 +109,8 @@ def main(args):
         ckpt_results_path = get_ckpt_results_path(
             ckpt_type, ckpt, args.results_path,
         )
-        ckpt_results_path.mkdir(parents=True, exist_ok=True)
+        if not args.dry_run:
+            ckpt_results_path.mkdir(parents=True, exist_ok=True)
         logger.info(f"Results will be saved to: `{ckpt_results_path}`")
         # get remaining tasks for this checkpoint
         remaining_tasks = get_remaining_tasks(
@@ -85,19 +138,22 @@ def main(args):
                 grouped_remaining_tasks,
                 args,
             )
+            task_groups = [task_group for _, task_group in grouped_remaining_tasks]
             # evaluate commands sequentially
-            for eval_command in eval_commands:
+            for eval_command, task_group in zip(eval_commands, task_groups):
                 eval_command = ' && '.join([
                     export_env_variable_cmd,
                     eval_command,
                 ])
                 logger.debug(f"\n# Run the following command in your terminal:\n{eval_command}\n")
+                if args.dry_run:
+                    dry_run_entries.append((f"{ckpt} [{ckpt_type}] tasks={task_group}", eval_command))
+                    continue
                 try:
                     subprocess.run(
                         eval_command,
                         check=True,
                         shell=True,
-                        cwd=str(args.local_benchmark_path)
                     )
                 except subprocess.CalledProcessError as e:
                     logger.error(f"Error evaluating {ckpt_type} {ckpt}: {e.stderr}")
@@ -106,7 +162,8 @@ def main(args):
         # ===== evaluate checkpoints using sbatch =====
         else:
             log_directory = Path(args.sbatch_log_path) / ckpt_results_path.name
-            log_directory.mkdir(parents=True, exist_ok=True)
+            if not args.dry_run:
+                log_directory.mkdir(parents=True, exist_ok=True)
             if args.task_per_job:
                 # flatten the grouped_remaining_tasks into one task per entry
                 grouped_remaining_tasks = [
@@ -126,20 +183,29 @@ def main(args):
                 grouped_remaining_tasks,
                 args,
             )
+            layout = args.slurm.layout
             for eval_command, task_group in zip(eval_commands, task_groups):
                 curr_log_filepath = log_directory / f"%j__{task_group}.log"
                 job_name = f"{args.job_name_prefix}__{ckpt_type}__{Path(ckpt).name}__{task_group}"
+                header = (
+                    f"{ckpt} [{ckpt_type}] tasks={task_group} | nodes={layout.nodes} "
+                    f"gpus/node={layout.gpus_per_node} ray={'yes' if layout.needs_ray else 'no'} "
+                    f"| nodelist={args.slurm.nodelist or 'any'}"
+                )
                 # filter out commands that are currently running
-                if job_name in get_active_slurm_job_names():
+                if active_job_names is None:
+                    active_job_names = get_active_slurm_job_names()
+                if job_name in active_job_names:
                     logger.warning(
                         f"Skipping `{ckpt_type}` checkpoint: `{ckpt}` on task: `{task_group}` "
                         f" because Slurm job `{job_name}` is already running!"
                     )
+                    if args.dry_run:
+                        dry_run_entries.append((f"SKIPPED (already in squeue): {job_name}", "# -"))
                     continue
                 # create the wrap command needed for sbatch submission
                 wrap_cmd = ' && '.join([
                     export_env_variable_cmd,
-                    f"cd {shlex.quote(str(args.local_benchmark_path))}",
                     f"echo '=== Evaluating {ckpt} [[{ckpt_type}]] ==='",
                     'echo "Machine name: $(hostname)"',
                     f"mkdir -p {shlex.quote(str(ckpt_results_path))}",
@@ -147,41 +213,27 @@ def main(args):
                         f"( {eval_command}; exit_code=$?; "
                         f"if [ $exit_code -eq 0 ]; then "
                         f"echo '=== Finished {ckpt} ==='; "
-                        f"else echo '=== FAILED {ckpt} (exit $exit_code) ==='; fi; "
+                        f"else echo '=== FAILED {ckpt} (exit '\"$exit_code\"') ==='; fi; "
                         f"exit $exit_code )"
                     )
                 ])
                 # create the actual sbatch command
-                sbatch_cmd = create_lm_eval_sbatch_cmd(
-                    partition = "defq",
-                    nodes = args.num_nodes_per_job,
-                    ntasks = args.num_nodes_per_job,
-                    cpus_per_task = args.num_nodes_per_job * 16, # 16 CPUs per node
-                    gpu = f"gpu:{math.ceil(args.gpu_per_job / args.num_nodes_per_job)}",
-                    job_name = job_name,
-                    log_filepath = curr_log_filepath,
-                    nodelist = args.nodelist,
-                    wrap_cmd = wrap_cmd,
+                sbatch_cmd = create_sbatch_cmd(
+                    args.slurm,
+                    job_name=job_name,
+                    log_filepath=curr_log_filepath,
+                    wrap_cmd=wrap_cmd,
                 )
-                sbatch_jobs.append(sbatch_cmd)
-        
+                sbatch_jobs.append((job_name, sbatch_cmd))
+                dry_run_entries.append((header, shlex.join(sbatch_cmd)))
+
+    # dry run: write the commands instead of running/submitting them
+    if args.dry_run:
+        return write_dry_run(args, dry_run_entries)
+
     # start submitting sbatch jobs
     if not args.sbatch: return
-    if len(sbatch_jobs) == 0:
-        logger.info("No sbatch jobs to submit (all checkpoints already evaluated)🎉")
-        return
-    # submit jobs to sbatch
-    logger.info(f"Submitting {len(sbatch_jobs)} jobs to sbatch...")
-    for idx, sbatch_cmd in enumerate(sbatch_jobs):
-        result = subprocess.run(
-            sbatch_cmd,
-            check=True,
-            capture_output=True,
-            text=True
-        )
-        job_id = result.stdout.strip()
-        logger.info(f"Submitted job #{idx + 1}: {job_id}")
-        time.sleep(args.sbatch_wait_time) # wait before submitting the next job
+    submit_sbatch_jobs(sbatch_jobs, args.sbatch_wait_time, args.fail_on_error)
 
 
 
@@ -208,10 +260,17 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--include-path", type=str, default=None,
+        help=(
+            "Additional directory with external task configs. Used to resolve "
+            "--tasks and passed to lm-eval as --include_path (ignored by mt-eval tasks)."
+        )
+    )
+    parser.add_argument(
         "--task-per-job", action="store_true",
         help=(
-            "Submit one sbatch job per (checkpoint, task) pair instead of "
-            "one sbatch job per checkpoint. Each (ckpt, task) runs on its own GPU."
+            "Submit one sbatch job per (checkpoint, task) pair instead of one job per "
+            "(checkpoint, group of tasks sharing the same harness/model/generation args)."
         )
     )
 
@@ -220,10 +279,11 @@ if __name__ == "__main__":
         help=f"Path to store evaluation results."
     )
     parser.add_argument(
-        "--local-benchmark-path", type=Path, default=LOCAL_BENCHMARK_PATH,
+        "--dummy", action="store_true",
         help=(
-            f"Path to the local benchmark datasets used by evaluation tasks " +
-            f"(default: {LOCAL_BENCHMARK_PATH})."
+            "Smoke-test the pipeline: run the requested --tasks once, locally, with "
+            "lm-eval's `dummy` model. No checkpoints are used (--instruct/--think are "
+            "ignored) and results go to <results-path>/dummy. mt-eval tasks are skipped."
         )
     )
     parser.add_argument(
@@ -258,11 +318,19 @@ if __name__ == "__main__":
         )
     )
     parser.add_argument(
-        "--max-model-length", type=int,
-        help= (
-            "Max model length to use with the model. If not set, it falls back "
-            "to the model's max-model-length. If both are set, the smaller value "
-            "wins."
+        "--max-gen-toks", type=int, default=None,
+        help=(
+            "Max generation tokens per request. If not set, it uses the task's "
+            "budget from configs.py (TASK_MAX_GEN_TOKS / DEFAULT_MAX_GEN_TOKS). "
+            "The harness clamps it to (context window - prompt length)."
+        )
+    )
+    parser.add_argument(
+        "--max-model-len", type=int, default=None,
+        help=(
+            "Fix vLLM's context window (max_model_len). If not set, lm-eval tasks "
+            "use vLLM auto-fit (-1): the model's native window if its KV cache "
+            "fits in GPU memory, otherwise the largest window that fits."
         )
     )
     parser.add_argument(
@@ -282,7 +350,7 @@ if __name__ == "__main__":
         "--gen-args", type=str, default=None,
         help=(
             "Extra generation hyperparameters passed to lm-eval --gen_kwargs, "
-            "excluding temperature and max-model-length.\n"
+            "excluding temperature and max_gen_toks.\n"
             "Example: --gen-args 'top_p=0.95, repetition_penalty=1.1'"
         ),
     )
@@ -310,97 +378,116 @@ if __name__ == "__main__":
         )
     )
     parser.add_argument(
-        "--hf-hub-cache-path", type=Path, default=HF_HUB_CACHE_PATH,
-        help="Path to cache HuggingFace models and datasets"
-    )
-    parser.add_argument(
         "--ignore-completion-metadata", action="store_true",
         help="ignore completion metadata."
     )
     parser.add_argument(
         "--sbatch", action="store_true",
-        help="Run the evaluation using sbatch instead of locally."
+        help="Run the evaluation using sbatch instead of locally (requires --cluster)."
     )
     parser.add_argument(
-        "--max-nodes", type=int,
+        "--cluster", type=str, default=None,
         help=(
-            "Number of sbatch jobs to submit in parallel"
+            "Slurm cluster profile from clusters.yaml (required with --sbatch): "
+            "GPUs per node, CPUs/memory per GPU, default sbatch options and allowed/excluded nodes."
+        )
+    )
+    parser.add_argument(
+        "--sbatch-args", type=str, default=None,
+        help=(
+            "Extra sbatch options in native sbatch syntax; they override the cluster profile's. "
+            "Pass it with `=`, e.g. --sbatch-args=\"--time=12:00:00 --qos=normal --exclusive\""
+        )
+    )
+    parser.add_argument(
+        "--max-nodes", type=int, default=None,
+        help=(
+            "Cap on the nodes your jobs may use at once: every job is restricted to the first "
+            "N allowed nodes, so extra jobs (also from other runs with the same settings) queue. "
+            "Defaults to the cluster profile's `max_nodes`."
         )
     )
     parser.add_argument(
         "--gpu-per-job", type=int, default=1,
         help=(
-            "Number of GPUs to use for each sbatch job (default: 1) "
+            "Number of GPUs for each evaluation (default: 1). With --sbatch, a job needing more "
+            "GPUs than the cluster's `gpus_per_node` spans several nodes and uses Ray."
         )
     )
     parser.add_argument(
-        "--sbatch-log-path", type=Path, default=SBATCH_LOG_PATH,
-        help="Path to store sbatch logs"
+        "--sbatch-log-path", type=Path, default=None,
+        help=f"Path to store sbatch logs (default: {SBATCH_LOG_PATH})"
     )
     parser.add_argument(
-        "--sbatch-wait-time", type=int, default=SBATCH_WAIT_TIME,
-        help="Time to wait between sbatch jobs (default: 10 seconds)"
+        "--sbatch-wait-time", type=int, default=None,
+        help=f"Seconds to wait between sbatch submissions (default: {SBATCH_WAIT_TIME})"
     )
     parser.add_argument(
-        "--job-name-prefix", type=str, default=DEFAULT_PROFILE,
+        "--job-name-prefix", type=str, default=None,
         help=f"A prefix for the job name (default: {DEFAULT_PROFILE})"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help=(
+            "Build every command but don't run or submit anything; the commands are written to "
+            "dry_run_<timestamp>.sh in --sbatch-log-path (with --sbatch) or --results-path (local)."
+        )
     )
 
 
     args = parser.parse_args()
+    # dummy mode ignores checkpoints and always runs locally
+    if args.dummy:
+        if args.instruct is not None or args.think is not None:
+            logger.warning("`--instruct`/`--think` are ignored in dummy mode (no checkpoints are used)!")
+        if args.sbatch:
+            logger.warning("`--sbatch` is ignored in dummy mode (dummy runs locally)!")
+            args.sbatch = False
     # no mode flag at all -> run all modes (each [] resolves to its defaults)
     if args.instruct is None and args.think is None:
         args.instruct = args.think = []
 
+    # sbatch-only flags: warn when they're passed to a local run, then fill defaults
+    sbatch_only_flags = {
+        "--cluster": args.cluster, "--sbatch-args": args.sbatch_args,
+        "--max-nodes": args.max_nodes, "--sbatch-log-path": args.sbatch_log_path,
+        "--sbatch-wait-time": args.sbatch_wait_time, "--job-name-prefix": args.job_name_prefix,
+        "--task-per-job": args.task_per_job or None,
+    }
+    if not args.sbatch:
+        for flag, value in sbatch_only_flags.items():
+            if value is not None:
+                logger.warning(f"`{flag}` is ignored without --sbatch (local mode)!")
+    if args.sbatch_log_path is None: args.sbatch_log_path = SBATCH_LOG_PATH
+    if args.sbatch_wait_time is None: args.sbatch_wait_time = SBATCH_WAIT_TIME
+    if args.job_name_prefix is None: args.job_name_prefix = DEFAULT_PROFILE
+
     # make sure every path argument is a Path object
-    args.results_path = Path(args.results_path)
-    args.local_benchmark_path = Path(args.local_benchmark_path)
-    args.sbatch_log_path = Path(args.sbatch_log_path)
-    args.hf_hub_cache_path = Path(args.hf_hub_cache_path)
+    args.results_path = Path(args.results_path).resolve()
+    args.sbatch_log_path = Path(args.sbatch_log_path).resolve()
+    if args.include_path is not None:
+        # resolve to an absolute path so sbatch jobs find it regardless of cwd
+        args.include_path = str(Path(args.include_path).resolve())
+        if not Path(args.include_path).is_dir():
+            parser.error(f"`--include-path` is not a directory: `{args.include_path}`")
     
     # sanity checks
-    if args.max_nodes is not None and args.max_nodes <= 0:
-        raise ValueError("`--max-nodes` must be positive")
+    if args.gpu_per_job <= 0:
+        parser.error("`--gpu-per-job` must be positive")
     if not args.sbatch:
         # if override flag is set, double-check with the user (fool-proofing)
-        if args.override:
+        if args.override and not args.dry_run:
             confirm = input(
                 "`--override` flag is set, want to override existing results? (y/n): "
             )
             if confirm.lower() != "y":
                 logger.error("Removing `--override` flag...")
                 args.override = False
-        if args.max_nodes:
-            logger.warning(
-                "`--max-nodes` argument will be ignored (interactive mode)!"
-            )
-        if args.sbatch_log_path:
-            logger.warning(
-                "`--sbatch-log-path` argument will be ignored (interactive mode)!"
-            )
-        if args.job_name_prefix:
-            logger.warning(
-                "`--job-name-prefix` argument will be ignored (interactive mode)!"
-            )
-        if args.sbatch_wait_time:
-            logger.warning(
-                "`--sbatch-wait-time` argument will be ignored (interactive mode)!"
-            )
-        if args.task_per_job:
-            logger.warning(
-                "`--task-per-job` argument will be ignored (interactive mode)!"
-            )
     else:
-        if args.gpu_per_job and args.gpu_per_job <= 0:
-            raise ValueError("`--gpu-per-job` must be positive")
-        args.num_nodes_per_job = get_num_nodes_per_job(args.gpu_per_job)
-        args.nodelist = get_m4_available_nodes()
-        available_nodes_count = args.nodelist.count(',') + 1
-        if args.max_nodes and available_nodes_count > args.max_nodes:
-            args.nodelist = ','.join(args.nodelist.split(',')[:args.max_nodes])
-            logger.info(
-                f"Using only --max-nodes={args.max_nodes} nodes: {args.nodelist}"
-            )
+        if not args.cluster:
+            parser.error("`--sbatch` requires `--cluster <name>` (a profile from clusters.yaml)")
+        # job layout (nodes, GPUs per node, Ray), sbatch options and node list
+        args.slurm = resolve_slurm_config(args)
 
     #! ANWAR: commented this condition on 20th of August 2026
     # if args.profile == "optimized" and not args.task_per_job:

@@ -3,7 +3,7 @@ This script is adapted from jais_efforts/infer_vllm.py
 
 Example
 -------
-python judge_vllm.py --results-path /jais3/eval/results/<model_dir> --batch-size 16384 \
+python judge_vllm.py --results-path <results-dir>/<model_dir> --batch-size 16384 \
     --judge-params "seed=42,max_tokens=8192,temperature=0"
 
 Notes
