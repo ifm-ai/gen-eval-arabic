@@ -68,6 +68,7 @@ def get_model_args(model, args):
         "num_concurrent": args.num_concurrent,
         "max_retries": args.max_retries,
         "timeout": args.timeout,
+        "log_requests": args.log_requests,
     })
 
 
@@ -283,6 +284,13 @@ if __name__ == "__main__":
         "--lm-eval-verbosity", type=str, default=LM_EVAL_VERBOSITY,
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help=f"Verbosity level for lm-eval (default: {LM_EVAL_VERBOSITY})."
+    )
+    parser.add_argument(
+        "--log-requests", type=str, default="none", choices=["none", "first", "all"],
+        help=(
+            "Log the HTTP request LiteLLM sends to the provider as a curl command (API key masked): "
+            "`first` = first request of each task, `all` = every request (default: none)."
+        )
     )
     parser.add_argument("--limit", type=int, default=None, help="Number of samples per task (default: all).")
     parser.add_argument("--system-instruction", type=str, default=None, help="System prompt prepended to every prompt.")
