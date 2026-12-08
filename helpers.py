@@ -242,7 +242,7 @@ def get_remaining_tasks(
     return remaining_tasks
 
 
-def get_model_args(ckpt_type, ckpt, model_length, args):
+def get_model_args(ckpt_type, ckpt, model_length, args, harness=DEFAULT_HARNESS):
     logger.debug(
         f"Building model args for `{ckpt_type}` checkpoint `{ckpt}`..."
     )
@@ -257,6 +257,11 @@ def get_model_args(ckpt_type, ckpt, model_length, args):
     # only override vLLM's context window when explicitly requested
     if model_length is not None:
         model_args["max_model_len"] = model_length
+    # prompts that leave less than min_gen_toks to generate fail the run, or are
+    # cut from --truncation's side (lm-eval only; mt-eval has its own logic)
+    if harness == DEFAULT_HARNESS:
+        model_args["truncation_side"] = args.truncation
+        model_args["min_gen_toks"] = args.min_gen_toks
 
     # set model arguments for `instruct` models
     if ckpt_type == "instruct":
@@ -518,6 +523,11 @@ def group_tasks_by_hyperparameters(tasks, ckpt_type, ckpt, profile_hyperparams, 
     for task in tasks:
         # get task metadata
         harness, domain, language, task_requested_gen_toks = get_task_metadata(task)
+        if harness != DEFAULT_HARNESS and args.truncation != "none":
+            logger.warning(
+                f"`--truncation {args.truncation}` doesn't apply to `{task}`: "
+                f"the `{harness}` harness has its own prompt-length handling."
+            )
         # get model hyperparameters from profile
         model_hyperparams = get_model_hyperparams(
             ckpt,
@@ -529,7 +539,7 @@ def group_tasks_by_hyperparameters(tasks, ckpt_type, ckpt, profile_hyperparams, 
         # get model arguments
         ckpt_model_length = resolve_max_model_len(harness, args)
         ckpt_gen_toks = resolve_max_gen_toks(task_requested_gen_toks, args)
-        ckpt_model_args = get_model_args(ckpt_type, ckpt, ckpt_model_length, args)
+        ckpt_model_args = get_model_args(ckpt_type, ckpt, ckpt_model_length, args, harness)
         # get generation arguments (per-task)
         ckpt_gen_args = get_gen_args(ckpt_gen_toks, model_hyperparams, args)
         # group tasks by their harness, model arguments, and generation arguments

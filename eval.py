@@ -326,6 +326,24 @@ if __name__ == "__main__":
         )
     )
     parser.add_argument(
+        "--truncation", type=str, default="none", choices=["none", "left", "right", "middle"],
+        help=(
+            "What to do with a prompt that leaves less than --min-gen-toks tokens to "
+            "generate in the context window. `none` (default): fail the run before "
+            "generating. `left`/`right`/`middle`: cut the prompt from that side to leave "
+            "exactly --min-gen-toks. Prompts are never cut to make room for the full "
+            "--max-gen-toks. `right` removes the end of the prompt, including the chat "
+            "template's assistant header. lm-eval tasks only."
+        )
+    )
+    parser.add_argument(
+        "--min-gen-toks", type=int, default=DEFAULT_MIN_GEN_TOKS,
+        help=(
+            "Minimum tokens a prompt must leave to generate, capped by the task's "
+            f"max_gen_toks (default: {DEFAULT_MIN_GEN_TOKS}). See --truncation."
+        )
+    )
+    parser.add_argument(
         "--max-model-len", type=int, default=None,
         help=(
             "Fix vLLM's context window (max_model_len). If not set, lm-eval tasks "
@@ -472,6 +490,8 @@ if __name__ == "__main__":
             parser.error(f"`--include-path` is not a directory: `{args.include_path}`")
     
     # sanity checks
+    if args.min_gen_toks < 1:
+        parser.error("`--min-gen-toks` must be at least 1")
     if args.gpu_per_job <= 0:
         parser.error("`--gpu-per-job` must be positive")
     if not args.sbatch:

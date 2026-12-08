@@ -288,6 +288,8 @@ Main arguments:
 | `--seed` | Evaluation seed. |
 | `--batch-size` | Batch size passed to `lm-eval`. |
 | `--max-gen-toks` | Max generation tokens per request. Defaults to the task budget in `configs.py`; the harness clamps it to the context window minus the prompt. |
+| `--truncation` | What to do with a prompt that leaves less than `--min-gen-toks` tokens to generate: `none` (default) fails the run before generating; `left`/`right`/`middle` cut the prompt from that side to leave exactly `--min-gen-toks`. Prompts are never cut to make room for the full `--max-gen-toks`. `right` also removes the chat template's assistant header. The log shows, per task, how many prompts were cut and how much (tokens and % of the prompt); each sample's completion metadata records it. lm-eval tasks only. |
+| `--min-gen-toks` | Minimum tokens a prompt must leave to generate, capped by the task's `max_gen_toks` (default: `DEFAULT_MIN_GEN_TOKS` = 1024 in `configs.py`). |
 | `--max-model-len` | Fix vLLM's context window. If omitted, lm-eval tasks use vLLM auto-fit (`-1`): the native window if its KV cache fits in GPU memory, otherwise the largest window that fits. mt-eval tasks keep the native window. |
 | `--temperature` | Generation temperature. |
 | `--dtype` | vLLM dtype. |

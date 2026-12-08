@@ -13,6 +13,9 @@ DTYPE="bfloat16"
 GPU_MEM_UTIL = 0.90
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_GEN_TOKS = 1_048_576 # generation budget; vLLM clamps it to (context window - prompt)
+# a prompt must leave at least this many tokens to generate (capped by the task's
+# budget); otherwise it fails the run, or is cut with --truncation left/right/middle
+DEFAULT_MIN_GEN_TOKS = 1024
 # ATTENTION_BACKEND = "TRITON_ATTN"
 LM_EVAL_VERBOSITY = "DEBUG"
 LOGGER_LEVEL = "DEBUG"
