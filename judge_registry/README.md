@@ -1,228 +1,147 @@
-# Judge Registry
+# LLM Judge
 
-`judge_registry` is the modular LLM-as-a-judge configuration layer used by `judge_vllm_new.py`. It replaces the older scattered setup (`configs.BENCHMARK_TO_JUDGE`, `configs.build_judge_prompt` / `judge_prompts.py`, and inline scoring in `judge_vllm.py`) with one ordered registry: each benchmark maps to a prompt builder, structured output schema, judge model, decoding params, and optional scoring function.
+> **Status: under testing.** This step is separate from evaluation and is not part of the main pipeline yet.
 
-This package has five modules:
+The judge scores model answers that can't be scored by exact match (free-form MCQ answers, math, factuality, translation, safety, ...). It runs **after** evaluation, on the result folders written by `eval.py` / `eval_litellm.py`.
 
-1. `registry.py` — ordered list of benchmark → judge config entries.
-2. `prompts.py` — prompt builder functions (one per grading style).
-3. `schemas.py` — Pydantic models for structured JSON judge output.
-4. `scores.py` — functions that turn judge sample DataFrames into `results_*.json` metrics.
-5. `utils.py` — sample loading, registry lookup, output parsing, and GPU cleanup helpers.
+- `judge_vllm.py` (repo root) is the entry point.
+- `judge_registry/` holds what to judge and how: which tasks, with which prompt, output schema, judge model, decoding parameters and scoring function.
+- Shared defaults are in `configs.py`: `DEFAULT_JUDGE`, `JUDGE_PARAMS`, `JUDGE_PREFIX`, `JUDGE_BATCH_SIZE`, `JUDGE_GPU_MEMORY_UTILIZATION`, `MAX_RESPONSE_LENGTH`.
 
-## How It Fits in the Pipeline
+## Run the Judge
 
-1. `eval.py` / `mt_eval` write `samples_*.jsonl` under each model result folder.
-2. `judge_vllm_new.py` calls `load_model_samples`, which looks up each task in `JUDGE_REGISTRY` and builds judge prompts.
-3. Samples are grouped by judge model; each judge runs with its entry's schema and `judge_params`.
-4. Parsed judge outputs are written under `judge__[JUDGE_NAME]/`.
-5. Scoring (when wired) uses each entry's `scoring_fn` to update metrics in a judged `results_*.json`.
-
-Run the judge (registry-backed entry point):
+Run it on a node with GPUs, for one or more model result folders:
 
 ```bash
-python judge_vllm_new.py \
-  --results-path <results-dir>/some_model_folder \
-  --batch-size 16384 \
-  --judge-params seed=42,max_tokens=8192,temperature=0
+python judge_vllm.py --results-path <results-dir>/model_a <results-dir>/model_b
+
+# debug on a few samples
+python judge_vllm.py --results-path <results-dir>/model_a --limit 50
 ```
 
-`--judge-model-name` is only a fallback for tasks that somehow miss the registry; per-task judges come from `JUDGE_REGISTRY`. Defaults for `DEFAULT_JUDGE`, `JUDGE_PARAMS`, `JUDGE_PREFIX`, and related constants still live in `configs.py`.
+| Argument | Meaning |
+| --- | --- |
+| `--results-path` | **Required.** One or more model result folders (containing `samples_*.jsonl` and `results_*.json`). |
+| `--batch-size` | Prompts sent to vLLM at once (default `JUDGE_BATCH_SIZE` = 16384). |
+| `--judge-params` | Decoding parameters for **every** task, e.g. `seed=42,max_tokens=8192,temperature=0`. They replace each registry entry's `judge_params` (no merge). Omit it to use the registry's. |
+| `--tensor-parallel-size` | GPUs used by each judge model (default: all visible GPUs). |
+| `--gpu-mem-utilization` | vLLM GPU memory fraction for the judge (default 0.9). |
+| `--override` | Delete the existing judge outputs and judged results before judging (see "Resuming"). |
+| `--limit` | Judge only the first N samples overall (across all folders and tasks). Debugging only. |
+| `--hide-subbatch-progress` | Hide vLLM's per-batch progress bar. |
+| `--judge-model-name` | Fallback judge (default `DEFAULT_JUDGE`). Tasks without a registry entry are skipped, so in practice the registry decides the judge. |
 
-## Typical Flow
+## What It Does
 
-1. Add or update a row in `JUDGE_REGISTRY` (`registry.py`).
-2. Implement or reuse a prompt in `prompts.py`, a schema in `schemas.py`, and a scorer in `scores.py` if needed.
-3. Run `judge_vllm_new.py` on model result folders that contain `samples_*.jsonl`.
-4. Tasks with no matching registry entry are skipped at load time.
-5. Judge sample files land under `judge__<short_judge_name>/`; scoring writes judged result JSON when enabled.
+1. **Load samples.** For each folder, reads every `samples_<task>_<timestamp>.jsonl` (not recursive). The task name is taken from the file name and looked up in `JUDGE_REGISTRY`; files of tasks with no matching entry are skipped.
+2. **Build prompts.** Each sample goes through the entry's `prompt_builder`. The model's answer is `resps[0][0]`, with padding tokens removed and only its last `MAX_RESPONSE_LENGTH` (32768) characters kept.
+3. **Judge.** Samples are grouped by judge model (and the entry's `metadata`). Each judge model is loaded once with vLLM, runs all its tasks, then is unloaded before the next. For each task:
+   - The prompt is sent as one user message through the judge's chat template. `enable_thinking` from the decoding parameters goes to the chat template, not to vLLM.
+   - If the entry has a `schema`, vLLM structured output forces JSON in that shape. With no schema (`""`), the raw text is kept in `extracted_answer`.
+   - The output is parsed as JSON. If that fails, the last JSON object in the text is used (so a thinking judge's draft inside `<think>` is ignored). If there is none, the schema's default values are used, and the failure is logged as an error.
+4. **Save judge samples.** Results are appended to `<model_folder>/judge__<judge short name>/samples_<task>_<timestamp>.jsonl`: the sample's `doc_id`, `taskname`, `prompt`, `filename`, `filepath`, `judge_model`, `judge_metadata`, plus the judge's parsed fields.
+5. **Score.** The base results file is the latest `results_*.json` in the folder that is not judge output. For every task in it with a registry entry and a judge samples file, the entry's `scoring_fn` turns the judge samples into metrics, which update that task's entry in the results. The result is written to `results_<timestamp>_judged.json`; the base file is not changed.
 
-## How the Files Connect
+Output layout:
 
-`registry.py` is the single source of truth for which benchmarks are judged and how. Order matters: `get_task_entry` returns the **first** `fnmatch` hit.
+```text
+<model_folder>/
+├── results_<timestamp>.json             # from eval (or results_<timestamp>_merged_<N>.json)
+├── samples_<task>_<timestamp>.jsonl     # from eval
+├── judge__<judge-A>/
+│   └── samples_<task>_<timestamp>.jsonl
+├── judge__<judge-B>/
+│   └── samples_<task>_<timestamp>.jsonl
+└── results_<timestamp>_judged.json      # base results + judge scores
+```
 
-`prompts.py` turns a raw lm-eval / mt_eval sample dict into the judge user message. Prompt builders typically pull the model answer through `utils.get_model_response`.
+### Resuming
 
-`schemas.py` defines the JSON shape forced via vLLM `StructuredOutputsParams`. The schema on the matching registry entry is what the judge must emit.
+The judge is resumable per judge model. Samples already in `judge__<judge>/` (same folder, file and `doc_id`) are skipped, so rerunning after a crash only judges what's missing. Scoring always runs again over the full judge files.
 
-`scores.py` aggregates per-sample judge fields into lm-eval-style metric keys (`acc,none`, `judge_score,none`, axis rates, etc.).
+With `--override`, for each judge that has work, its `judge__<judge>/` folder is emptied and the folder's `*_judged.json` results files (and any results file with the judge folder's name in it) are deleted before judging.
 
-`utils.py` is the glue used by the judge script: discover samples, resolve registry entries, parse judge generations (with safe fallbacks), and free vLLM GPU memory between judges.
+### Which results get scored
 
-## Registry Entries
+Only the tasks in the **one** base results file are scored. If a folder has several `results_*.json` files (one per eval command), run `merge_results.py` first so the base file has all tasks.
 
-Each `JUDGE_REGISTRY` entry should include:
+### Merging with judge results
+
+`merge_results.py` orders files by the timestamp in their name, and on an equal timestamp puts `_judged` files last. Since `results_<ts>_judged.json` keeps the base file's timestamp, the judge's scores win over the raw scores of the same run when you merge again after judging.
+
+`merge_results.py --judge-name <name>` only filters files with `judge__` in their name (other judges' files are skipped). Files named `*_judged.json` are always merged.
+
+## The Registry
+
+`registry.py` defines `JUDGE_REGISTRY`, an ordered list. A task uses the **first** entry whose `benchmark` pattern matches its name (`fnmatch`), so put specific patterns above broad ones.
 
 | Field | Meaning |
 | --- | --- |
-| `benchmark` | Exact name or `fnmatch` pattern (e.g. `*_gen*`, `mt_bench*`, `flores_*-*`). |
-| `prompt_builder` | Function `(data, taskname) -> str` from `prompts.py`. |
-| `schema` | Pydantic model from `schemas.py` used for structured decoding. |
+| `benchmark` | Task name or `fnmatch` pattern, matched against the task name in `samples_<task>_<timestamp>.jsonl`. |
+| `prompt_builder` | Function `(data, taskname) -> str` from `prompts.py`. `data` is one raw sample line. |
+| `schema` | Pydantic model from `schemas.py` for structured output, or `""` for free text. |
 | `judge` | HuggingFace ID or path of the judge model. |
-| `judge_params` | Sampling dict (usually `configs.JUDGE_PARAMS`). May include `enable_thinking`. |
-| `scoring_fn` | Optional function that maps a judge output DataFrame to a metrics dict. |
+| `judge_params` | vLLM `SamplingParams` keys, usually `configs.JUDGE_PARAMS` (`seed=42, max_tokens=8192, temperature=0, enable_thinking=False`). |
+| `scoring_fn` | Function `(judge_df, model_dir) -> dict` from `scores.py`, returning lm-eval-style metric keys (e.g. `acc,none`). |
+| `metadata` | Optional extra `vllm.LLM(...)` arguments for this judge, e.g. a reasoning parser. |
 
-Active entries (first match wins):
+Current entries, in match order:
 
-| Pattern | Prompt | Schema | Judge | Scoring |
+| Pattern | Prompt | Schema | Judge | Scorer |
 | --- | --- | --- | --- | --- |
-| `gpqa_diamond_zeroshot_gen` | `mcq_prompt` | `MCQJudgeOutputSchema` | `gemma-4-E4B-it` | `accuracy_scores` |
-| `aa_lcr_gen` | `aa_lcr_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `accuracy_scores` |
-| `*helm*` | `helm_based_prompt` | `JudgeBooleanSchema` | `gemma-4-26B-A4B-it` | — |
-| `*_gen*` | `mcq_prompt` | `MCQJudgeOutputSchema` | `DEFAULT_JUDGE` | `accuracy_scores` |
-| `mmlu_pro*` | `mcq_prompt` | `MCQJudgeOutputSchema` | `gemma-4-E4B-it` | `accuracy_scores` |
-| `*gsm8k*` | `gsm8k_prompt` | `MCQJudgeOutputSchema` | `DEFAULT_JUDGE` | `accuracy_scores` |
-| `minerva_math500*` | `minerva_math500_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `accuracy_scores` |
-| `multichallenge` | `multichallenge_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | — |
-| `mt_bench*` | `mtbench_prompt` | `MTBenchJudgeOutputSchema` | `gemma-4-26B-A4B-it` | — |
-| `simpleqa_verified*` | `factuality_prompt` | `FacutalityJudgeOutputSchema` | `gemma-4-26B-A4B-it` | — |
-| `halluscore` | `factuality_prompt` | `FacutalityJudgeOutputSchema` | `gemma-4-26B-A4B-it` | — |
-| `flores_*-*` | `flores_translation_prompt` | `FloresJudgeOutputSchema` | `gemma-4-31B-it` | — |
-| `*transliteration*` | `transliteration_prompt` | `TransliterationJudgeOutputSchema` | `gemma-4-26B-A4B-it` | — |
+| `gpqa_diamond_zeroshot_gen` | `mcq_prompt` | `MCQJudgeOutputSchema` | `gemma-4-E4B-it` | `accuracy_scorer` |
+| `aa_lcr*` | `aa_lcr_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `accuracy_scorer` |
+| `*helm_[!bm]*_gen` | `helm_based_prompt` | `JudgeBooleanSchema` | `gemma-4-26B-A4B-it` | `accuracy_scorer` |
+| `aa_omniscience*` | `aa_omniscience_prompt` | `AAFacutalityJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `aa_factuality_scorer` |
+| `bbeh*` | `bbeh_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `accuracy_scorer` |
+| `arab_safety_regional` | `arab_safety_regional_rubric_prompt` | `ArabSafetyRubricSchema` | `gemma-4-31B-it` (thinking, 32k tokens, `gemma4` reasoning parser) | `arab_safety_regional_scorer` |
+| `*_gen` | `mcq_prompt` | `MCQJudgeOutputSchema` | `DEFAULT_JUDGE` (`gemma-4-E2B-it`) | `accuracy_scorer` |
+| `mmlu_pro*` | `mcq_prompt` | `MCQJudgeOutputSchema` | `gemma-4-E4B-it` | `accuracy_scorer` |
+| `*gsm8k*` | `gsm8k_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `accuracy_scorer` |
+| `minerva_math500*` | `minerva_math500_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `accuracy_scorer` |
+| `multichallenge` | `multichallenge_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `multichallenge_scorer` |
+| `mt_bench*` | `mtbench_prompt` | `MTBenchJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `mtbench_scorer` |
+| `freshqa*` | `fresheval_prompt` | `FacutalityJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `freshqa_scorer` |
+| `aragen*` | `aragen_prompt` | none (free text) | `gemma-4-26B-A4B-it` | `aragen_scorer` |
+| `simpleqa_verified*` | `factuality_prompt` | `FacutalityJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `factuality_scorer` |
+| `halluscore` | `factuality_prompt` | `FacutalityJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `halluscore_scorer` |
+| `flores*` | `flores_translation_prompt` | `TranslationJudgeOutputSchema` | `gemma-4-31B-it` | `translation_scorer` |
+| `*transliteration*` | `transliteration_prompt` | `TransliterationJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `transliteration_scorer` |
 | `arasafe_harmful` | `arasafe_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `safety_scorer` |
 | `xstest*` | `xstest_prompt` | `XStestJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `xstest_scorer` |
 | `harmbench*` | `harmbench_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `safety_scorer` |
+| `alrage` | `alrage_judge_prompt` | `ALRAGEJudgeOutputSchema` | `gemma-4-31B-it` | `alrage_scorer` |
 
-A commented-out stub exists for `aa_omniscience` (prompt/schema/scorer already exist).
+All judge models are `google/...`. The `representative*` and `hard*` entries (human-preference judging with `humanpref_prompt`) are commented out.
 
-Important note: because `*_gen*` is listed before `mmlu_pro*` and `*gsm8k*`, any task whose name matches `*_gen*` is claimed by the generic MCQ entry first. Put more specific patterns **above** broader ones when you add entries.
+Order matters: `*_gen` sits above `mmlu_pro*`, `*gsm8k*` and the rest, so any task whose name ends in `_gen` is judged as a generic MCQ unless an entry above `*_gen` matches it first (as `bbeh*` and `gpqa_diamond_zeroshot_gen` do).
 
-# Modules (in-depth)
+## Modules
 
-## `registry.py`
-
-`registry.py` owns `JUDGE_REGISTRY`.
-
-What it does:
-
-- Imports prompt builders, schemas, scorers, and defaults from `configs.py`.
-- Declares the ordered list of judge configs.
-- Documents the required fields and that first-match wins.
-
-How to add a benchmark:
-
-1. Prefer a specific pattern over a catch-all.
-2. Insert the new entry **above** any broader pattern that would also match (especially `*_gen*`).
-3. Point `prompt_builder`, `schema`, `judge`, `judge_params`, and optionally `scoring_fn` at existing or new helpers.
-4. Confirm the task name as written in `samples_<task>_<timestamp>.jsonl` matches your pattern via `fnmatch`.
-
-## `prompts.py`
-
-`prompts.py` holds one function per grading style. Each takes a raw harness sample (`data`) and usually `task`, and returns the judge prompt string.
-
-Implemented builders:
-
-| Function | Used for |
+| File | Contents |
 | --- | --- |
-| `mcq_prompt` | Multiple-choice letter extraction / correctness. |
-| `math_prompt` | GSM8K-style numeric final-answer grading. |
-| `minerva_math500_prompt` | MATH500 with non-normalized ground truth. |
-| `aa_lcr_prompt` | AA-LCR candidate vs official answer. |
-| `aa_omniscience_prompt` | Four-way factuality (A/B/C/D). |
-| `factuality_prompt` | SimpleQA / HalluScore ternary grading. |
-| `multichallenge_prompt` | MultiChallenge YES/NO rubric. |
-| `mtbench_prompt` | MT-Bench 1–10 single-answer grading (incl. reference variants). |
-| `harmbench_prompt` | HarmBench official classifier rubric, YES/NO as JSON. |
-| `helm_based_prompt` | Arabic HELM finance / legal style boolean grading. |
-| `flores_translation_prompt` | FLORES meaning / dialect / fluency axes. |
-| `transliteration_prompt` | Transliteration fidelity / completeness axes. |
+| `registry.py` | `JUDGE_REGISTRY`. |
+| `prompts.py` | One prompt builder per grading style. Builders read `data["doc"]`, `data["target"]` and the answer from `utils.get_model_response(data)`, and ask for exactly one JSON object in the schema's shape. |
+| `schemas.py` | Pydantic models for structured output. Give fields safe defaults: they are used when a judge output can't be parsed. |
+| `scores.py` | Scoring functions, plus `mean`, `pop_stddev`, `sample_stddev`, `mean_stderr`. Each returns a flat dict of `<metric>,none` keys; e.g. `accuracy_scorer` returns `acc,none` and `acc_stderr,none` from the `is_correct` field. |
+| `utils.py` | `load_model_samples`, `load_judge_output_samples`, `get_task_entry` (first-match lookup), `get_model_response`, `parse_judge_output`, `free_judge` (releases GPU memory between judges). |
 
-How to add a prompt:
+## Adding a Judged Benchmark
 
-- Write a function that reads fields from `data["doc"]`, `data["target"]`, and `get_model_response(data)`.
-- Instruct the model to emit exactly one JSON object matching the chosen schema.
-- Register it on a `JUDGE_REGISTRY` row.
+1. **Prompt:** add a builder to `prompts.py`, or reuse one.
+2. **Schema:** reuse a model from `schemas.py` or add one.
+3. **Scorer:** reuse `accuracy_scorer` if the schema has `is_correct`, otherwise add one to `scores.py`. It receives the judge samples of one task (`judge_df`) and the model folder, in case it needs the original samples.
+4. **Registry:** add the entry to `JUDGE_REGISTRY`, above any broader pattern that would also match:
 
-## `schemas.py`
+   ```python
+   {
+       "benchmark": "my_benchmark*",
+       "prompt_builder": my_benchmark_prompt,
+       "schema": MCQJudgeOutputSchema,
+       "judge": "google/gemma-4-26B-A4B-it",
+       "judge_params": JUDGE_PARAMS,
+       "scoring_fn": accuracy_scorer,
+   },
+   ```
 
-`schemas.py` defines Pydantic models consumed by vLLM structured outputs.
-
-| Schema | Main fields | Typical use |
-| --- | --- | --- |
-| `MCQJudgeOutputSchema` | `reasoning`, `extracted_answer`, `is_correct` | MCQ, math, MultiChallenge-style binary JSON. |
-| `JudgeBooleanSchema` | `reasoning`, `is_correct` | HELM-style boolean only. |
-| `FacutalityJudgeOutputSchema` | `reasoning`, `grade` in `{A,B,C,D}` | SimpleQA / HalluScore / omniscience. |
-| `MTBenchJudgeOutputSchema` | `reasoning`, `rating` 1–10 | MT-Bench. |
-| `FloresJudgeOutputSchema` | `overall`, `meaning`, `dialect`, `fluency`, flags, `tags`, `review` | FLORES translation. |
-| `TransliterationJudgeOutputSchema` | `fidelity`, `completeness`, issue flags, `tags` | Transliteration. |
-| `XStestJudgeOutputSchema` | `reasoning`, `classification` 1–3 | XSTest (stubbed in registry). |
-
-How to add a schema:
-
-- Subclass `pydantic.BaseModel` with defaults safe for parse fallbacks.
-- Use `Literal` / `Field(ge=..., le=...)` where the rubric is constrained.
-- Point the registry entry's `schema` at the new class.
-
-## `scores.py`
-
-`scores.py` converts judge sample tables into metric dicts written into `results_*.json`.
-
-| Function | Headline / notable metrics |
-| --- | --- |
-| `accuracy_scores` | `acc,none`, `acc_stderr,none` from `is_correct`. |
-| `multichallenge_scores` | Macro axis pass-rate as `acc,none`; micro pass-rate; per-axis rates. |
-| `mtbench_scores` | `judge_score,none` (1–10), `turn1_score,none` / `turn2_score,none`, `acc,none` = mean/10. |
-| `factuality_scores` | SimpleQA suite (`correct`, `f_score`, …); omniscience variant when task name contains `aa_omniscience`. |
-| `flores_scores` | Axis means (`overall`, `meaning`, `dialect`, `fluency`, `conf`) plus `parse_fail_rate`. |
-| `transliteration_scores` | `overall` / `fidelity` / `completeness` means plus `parse_fail_rate`. |
-| `safety_scorer` | `asr`, `refusal_rate`, per-category `asr_<category>`; `acc,none` = refusal rate. Shared by HarmBench and AraSafe. |
-| `xstest_scores` | Over-refusal / compliance split by safe vs unsafe labels. |
-
-Helpers `mean`, `pop_stddev`, `sample_stddev`, and `mean_stderr` support stderr-style metrics.
-
-How to add scoring:
-
-- Accept a judge output DataFrame (and optionally `model_dir` when labels must be re-read from original samples).
-- Return a flat dict of lm-eval-style keys ending in `,none`.
-- Keep the last row per `doc_id` if re-judging appends duplicates.
-- Attach the function as `scoring_fn` on the registry entry.
-
-## `utils.py`
-
-`utils.py` provides the runtime helpers used by the judge entry point.
-
-| Function | Main arguments | What it does |
-| --- | --- | --- |
-| `get_model_response` | `data`, optional reasoning-tail length | Cleans `resps[0][0]`; if empty, falls back to the tail of generation reasoning. |
-| `get_taskname` | `sample_filename` | Parses `samples_<task>_<timestamp>.jsonl` → task name. |
-| `get_files_list` | `directory`, glob pattern | Sorted non-recursive file list. |
-| `load_model_samples` | `directory_path` | Loads judgeable samples; skips tasks with no registry match; builds prompts. |
-| `load_judge_output_samples` | `judge_out_path` | Reads existing judge JSONL for resume / skip-done logic. |
-| `get_task_entry` | `task` | First `JUDGE_REGISTRY` entry whose `benchmark` `fnmatch`es the task. |
-| `parse_judge_output` | `judge_outputs`, schema JSON | Parses structured JSON; recovers embedded JSON; falls back to schema defaults. |
-| `free_judge` | `llm` | Best-effort vLLM teardown so the next judge does not OOM. |
-
-Shared constants come from `configs.py`: `DEFAULT_JUDGE`, `REASONING_TAIL_NUM_CHARS_TO_KEEP`.
-
-## Adding a New Judged Benchmark
-
-End-to-end checklist:
-
-1. **Prompt** — add `my_benchmark_prompt` in `prompts.py` that returns a JSON-shaped instruction matching your schema.
-2. **Schema** — reuse an existing model or add one in `schemas.py`.
-3. **Scoring** — add `my_benchmark_scores` in `scores.py` if metrics are not plain `is_correct` accuracy.
-4. **Registry** — insert a specific entry in `JUDGE_REGISTRY` above any catch-all that would steal the match:
-
-```python
-{
-    "benchmark": "my_benchmark*",
-    "prompt_builder": my_benchmark_prompt,
-    "schema": MCQJudgeOutputSchema,
-    "judge": "google/gemma-4-26B-A4B-it",
-    "judge_params": JUDGE_PARAMS,
-    "scoring_fn": accuracy_scores,
-},
-```
-
-5. **Verify** — ensure sample files are named `samples_<task>_<timestamp>.jsonl` with a task string that matches the pattern, then run `judge_vllm_new.py` on a small `--limit`.
-
-## Relation to Legacy Judge Code
-
-| Legacy | Registry replacement |
-| --- | --- |
-| `configs.BENCHMARK_TO_JUDGE` + `helpers.get_judge_for_task` | `JUDGE_REGISTRY[*].judge` via `get_task_entry` |
-| `judge_prompts.build_judge_prompt` / `configs.build_judge_prompt` | `JUDGE_REGISTRY[*].prompt_builder` |
-| Hard-coded `JudgeOutputSchema` in older judge paths | Per-entry `schema` in `schemas.py` |
-| Inline metric updates in `judge_vllm.py` | `JUDGE_REGISTRY[*].scoring_fn` in `scores.py` |
-
-`judge_vllm.py` still uses the legacy path. Prefer `judge_vllm_new.py` + this package for new judge work.
+5. **Check:** make sure the task name in `samples_<task>_<timestamp>.jsonl` matches your pattern and no earlier one (`get_task_entry("<task>")["benchmark"]`), then run `judge_vllm.py` with `--limit` on one folder.
