@@ -12,10 +12,14 @@ from slurm import (
 from logger import logger
 
 
+# harnesses with a `dummy` model (lm-eval's; mt-eval's CPU engine)
+DUMMY_HARNESSES = {"lm_eval", "mt_eval"}
+
+
 def run_dummy(args, task_manager):
-    """Run the requested tasks once with lm-eval's dummy model (no checkpoints, no GPU)."""
+    """Run the requested tasks once with each harness's dummy model (no checkpoints, no GPU)."""
     logger.info("========================================================")
-    logger.info("Dummy run: evaluating the requested tasks with lm-eval's `dummy` model")
+    logger.info("Dummy run: evaluating the requested tasks with the harnesses' `dummy` models")
     logger.info("========================================================")
     results_path = args.results_path / "dummy"
     if not args.dry_run:
@@ -25,42 +29,47 @@ def run_dummy(args, task_manager):
     tasks = get_remaining_tasks(
         "dummy", "dummy", task_manager, args.tasks, results_path, override=True
     )
-    lm_eval_tasks = []
+    # one command per harness: a command runs a single harness
+    tasks_by_harness = {}
     for task in tasks:
         harness = TASK_TO_HARNESS.get(task, DEFAULT_HARNESS)
-        if harness != DEFAULT_HARNESS:
+        if harness not in DUMMY_HARNESSES:
             logger.warning(
                 f"Skipping `{task}`: dummy runs are not implemented for the "
                 f"`{harness}` harness."
             )
             continue
-        lm_eval_tasks.append(task)
-    if not lm_eval_tasks:
+        tasks_by_harness.setdefault(harness, []).append(task)
+    if not tasks_by_harness:
         logger.error("No tasks left to run in dummy mode!")
         return
-    eval_cmd = create_eval_cmd(
-        tasks=lm_eval_tasks,
-        harness=DEFAULT_HARNESS,
-        per_model_args=None,
-        per_gen_args=None,
-        output_path=results_path,
-        model="dummy",
-        seed=args.seed,
-        limit=args.limit,
-        lm_eval_verbosity=args.lm_eval_verbosity,
-        system_instruction=args.system_instruction,
-        include_path=args.include_path,
-    )
-    eval_command = ' && '.join([set_environment_variables(args), shlex.join(eval_cmd)])
-    logger.debug(f"\n# Run the following command in your terminal:\n{eval_command}\n")
+    entries = []
+    for harness, harness_tasks in tasks_by_harness.items():
+        eval_cmd = create_eval_cmd(
+            tasks=harness_tasks,
+            harness=harness,
+            per_model_args=None,
+            per_gen_args=None,
+            output_path=results_path,
+            model="dummy",
+            seed=args.seed,
+            limit=args.limit,
+            lm_eval_verbosity=args.lm_eval_verbosity,
+            system_instruction=args.system_instruction,
+            include_path=args.include_path,
+        )
+        eval_command = ' && '.join([set_environment_variables(args), shlex.join(eval_cmd)])
+        logger.debug(f"\n# Run the following command in your terminal:\n{eval_command}\n")
+        entries.append((f"dummy run, harness={harness}, tasks={harness_tasks}", eval_command))
     if args.dry_run:
-        return write_dry_run(args, [(f"dummy run, tasks={lm_eval_tasks}", eval_command)])
-    try:
-        subprocess.run(eval_command, check=True, shell=True)
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Dummy run failed: {e}")
-        if args.fail_on_error:
-            raise e
+        return write_dry_run(args, entries)
+    for header, eval_command in entries:
+        try:
+            subprocess.run(eval_command, check=True, shell=True)
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Dummy run failed ({header}): {e}")
+            if args.fail_on_error:
+                raise e
 
 
 def main(args):
@@ -282,8 +291,9 @@ if __name__ == "__main__":
         "--dummy", action="store_true",
         help=(
             "Smoke-test the pipeline: run the requested --tasks once, locally, with "
-            "lm-eval's `dummy` model. No checkpoints are used (--instruct/--think are "
-            "ignored) and results go to <results-path>/dummy. mt-eval tasks are skipped."
+            "each harness's `dummy` model (lm-eval's, and mt-eval's CPU engine). No "
+            "checkpoints are used (--instruct/--think are ignored) and results go to "
+            "<results-path>/dummy."
         )
     )
     parser.add_argument(
@@ -333,7 +343,7 @@ if __name__ == "__main__":
             "generating. `left`/`right`/`middle`: cut the prompt from that side to leave "
             "exactly --min-gen-toks. Prompts are never cut to make room for the full "
             "--max-gen-toks. `right` removes the end of the prompt, including the chat "
-            "template's assistant header. lm-eval tasks only."
+            "template's assistant header. lm-eval and mt-eval tasks."
         )
     )
     parser.add_argument(
@@ -346,9 +356,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max-model-len", type=int, default=None,
         help=(
-            "Fix vLLM's context window (max_model_len). If not set, lm-eval tasks "
-            "use vLLM auto-fit (-1): the model's native window if its KV cache "
-            "fits in GPU memory, otherwise the largest window that fits."
+            "Fix vLLM's context window (max_model_len). If not set, lm-eval and "
+            "mt-eval tasks use vLLM auto-fit (-1): the model's native window if its "
+            "KV cache fits in GPU memory, otherwise the largest window that fits."
         )
     )
     parser.add_argument(

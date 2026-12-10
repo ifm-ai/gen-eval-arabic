@@ -29,7 +29,8 @@ clusters:
     mem_per_gpu: <memory-per-gpu>
     # max_nodes: <max-nodes>
     # setup: []
-    # env: {}
+    # env:   # e.g. where mt-eval reads its benchmark data
+    #   LOCAL_BENCHMARK_PATH: <benchmarks-dir>
     # ray_env: {}
     sbatch:
       account: <your-account>

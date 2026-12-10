@@ -26,6 +26,7 @@ THINKING_CLOSING_TAGS = (
     r"</think_faster>|" # Jais 3 low reasoning (old name)
     r"</think_fast>|" # Jais 3 medium reasoning (old name)
     r"</ifm\|think>|"  # Jais 3 high reasoning
+    r"</ifm\|think_fast>|" # Jais 3 medium reasoning
     r"</ifm\|think_faster>|" # Jais 3 low reasoning
     r"<channel\|>|" # Gemma 4 thinking closing tag
     r"<\|eom\|>|"

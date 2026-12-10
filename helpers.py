@@ -242,6 +242,11 @@ def get_remaining_tasks(
     return remaining_tasks
 
 
+# harnesses that fit prompts with lm-eval's vLLM rules: max_model_len=-1 (auto-fit),
+# truncation_side and min_gen_toks
+TRUNCATION_HARNESSES = {DEFAULT_HARNESS, "mt_eval"}
+
+
 def get_model_args(ckpt_type, ckpt, model_length, args, harness=DEFAULT_HARNESS):
     logger.debug(
         f"Building model args for `{ckpt_type}` checkpoint `{ckpt}`..."
@@ -258,8 +263,8 @@ def get_model_args(ckpt_type, ckpt, model_length, args, harness=DEFAULT_HARNESS)
     if model_length is not None:
         model_args["max_model_len"] = model_length
     # prompts that leave less than min_gen_toks to generate fail the run, or are
-    # cut from --truncation's side (lm-eval only; mt-eval has its own logic)
-    if harness == DEFAULT_HARNESS:
+    # cut from --truncation's side (both harnesses use lm-eval's vLLM rules)
+    if harness in TRUNCATION_HARNESSES:
         model_args["truncation_side"] = args.truncation
         model_args["min_gen_toks"] = args.min_gen_toks
 
@@ -405,8 +410,7 @@ def resolve_max_model_len(harness, args):
         return args.max_model_len
     # -1 = vLLM auto-fit: keep the native window if its KV cache fits in memory,
     # otherwise use the largest window that fits
-    # TODO: mt-eval doesn't handle -1 yet, so it keeps vLLM's native window (None)
-    if harness == DEFAULT_HARNESS:
+    if harness in TRUNCATION_HARNESSES:
         logger.debug("\tUsing vLLM auto-fit for max_model_len (-1).")
         return -1
     return None
@@ -523,7 +527,7 @@ def group_tasks_by_hyperparameters(tasks, ckpt_type, ckpt, profile_hyperparams, 
     for task in tasks:
         # get task metadata
         harness, domain, language, task_requested_gen_toks = get_task_metadata(task)
-        if harness != DEFAULT_HARNESS and args.truncation != "none":
+        if harness not in TRUNCATION_HARNESSES and args.truncation != "none":
             logger.warning(
                 f"`--truncation {args.truncation}` doesn't apply to `{task}`: "
                 f"the `{harness}` harness has its own prompt-length handling."
