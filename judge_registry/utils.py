@@ -87,6 +87,8 @@ def load_judge_output_samples(judge_out_path):
         df = pd.read_json(jsonl_filepath, lines=True)
         df["filepath"] = str(judge_out_path.parent)
         dfs.append(df)
+    if not dfs:
+        return pd.DataFrame(columns=["filepath", "filename", "doc_id"])
     return pd.concat(dfs, ignore_index=True)
 
 

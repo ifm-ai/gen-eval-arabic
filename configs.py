@@ -314,5 +314,8 @@ JUDGE_PARAMS = {
 }
 JUDGE_BATCH_SIZE = 16384
 JUDGE_GPU_MEMORY_UTILIZATION = 0.9
+JUDGE_VENV = "/lustre/scratch/shared-folders/investllm-project/venv/investllm_phase2_venv" # activated by run_judge.py (--venv)
+JUDGE_GPU_PER_JOB = 2 # GPUs per judge run = vLLM tensor-parallel size (run_judge.py --gpu-per-job)
+JUDGE_JOB_NAME_PREFIX = "judge" # sbatch jobs are named <prefix>__<model folder>
 #REASONING_TAIL_NUM_CHARS_TO_KEEP = 2000 # tail chars to keep from reasoning when no response is provided
 MAX_RESPONSE_LENGTH = 32768 # number of characters to keep from too long responses

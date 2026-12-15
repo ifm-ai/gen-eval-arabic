@@ -4,30 +4,71 @@
 
 The judge scores model answers that can't be scored by exact match (free-form MCQ answers, math, factuality, translation, safety, ...). It runs **after** evaluation, on the result folders written by `eval.py` / `eval_litellm.py`.
 
-- `judge_vllm.py` (repo root) is the entry point.
+- `run_judge.py` (repo root) is the entry point: it runs `judge_vllm.py` on each model folder, locally or with sbatch.
 - `judge_registry/` holds what to judge and how: which tasks, with which prompt, output schema, judge model, decoding parameters and scoring function.
-- Shared defaults are in `configs.py`: `DEFAULT_JUDGE`, `JUDGE_PARAMS`, `JUDGE_PREFIX`, `JUDGE_BATCH_SIZE`, `JUDGE_GPU_MEMORY_UTILIZATION`, `MAX_RESPONSE_LENGTH`.
+- Shared defaults are in `configs.py`: `DEFAULT_JUDGE`, `JUDGE_PARAMS`, `JUDGE_PREFIX`, `JUDGE_BATCH_SIZE`, `JUDGE_GPU_MEMORY_UTILIZATION`, `MAX_RESPONSE_LENGTH`, and for `run_judge.py`: `JUDGE_VENV`, `JUDGE_GPU_PER_JOB`, `JUDGE_JOB_NAME_PREFIX`.
 
 ## Run the Judge
 
-Run it on a node with GPUs, for one or more model result folders:
+Use `run_judge.py` (repo root). It finds the model result folders, then for each folder runs `judge_vllm.py` followed by `add_weighted_average_keys.py`, either locally or as **one sbatch job per folder**.
+
+```bash
+# every model folder under a results dir, one sbatch job each (2 GPUs per job)
+python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name>
+
+# merge each folder's results_*.json files first, then judge
+python run_judge.py --results-path <results-dir> --merge-first --sbatch --cluster <cluster-name>
+
+# debug: one folder, locally (on a GPU node), first 20 samples of each task
+python run_judge.py --results-path <results-dir>/<model_dir> --limit 20
+
+# print the commands only (written to dry_run_<timestamp>.sh)
+python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --dry-run
+```
+
+`--results-path` takes model folders (those containing `samples_*.jsonl`) or parent folders, whose direct sub-folders with `samples_*.jsonl` are judged. A folder is skipped when the checkpoint named in its `results_*.json` matches `BLACKLIST_CHECKPOINTS`, when `--max-age-days` is set and none of its `samples_*.jsonl` file names have a timestamp within that many days, and (with `--sbatch`) when a job with the same name (`judge__<folder>`) is already queued or running.
+
+Each folder's command:
+
+1. `merge_results.py --model-results-path <folder>`: only with `--merge-first`. Use it when a folder has several `results_*.json` files (see "Which results get scored").
+2. `judge_vllm.py --results-path <folder> --tensor-parallel-size <gpu-per-job>`, plus any judge options below.
+3. `add_weighted_average_keys.py <folder>`
+
+Before these, the command activates the judge's virtual env (`--venv`, default `JUDGE_VENV` in `configs.py`), sets `HF_HUB_OFFLINE=1` (unless you pass `--online-mode`), and `cd`s to the repo. With `--sbatch`, it also runs the cluster profile's `setup` lines and exports its `env` (from `clusters.yaml`). All judge models must already be in the HF cache.
+
+| `run_judge.py` argument | Meaning |
+| --- | --- |
+| `--results-path` | **Required.** Model folder(s), or parent folder(s) of model folders. |
+| `--merge-first` | Run `merge_results.py` on each folder before judging. Off by default. |
+| `--gpu-per-job` | GPUs per judge run, used as vLLM's tensor-parallel size (default `JUDGE_GPU_PER_JOB` = 2). Must fit on one node. |
+| `--max-age-days` | Skip folders with no samples generated in the last N days (default: no filter). |
+| `--venv` | Virtual env to activate (default `JUDGE_VENV`). `''` uses the current environment. |
+| `--online-mode` | Don't set `HF_HUB_OFFLINE=1`. |
+| `--sbatch`, `--cluster` | Submit one job per folder, using a profile from `clusters.yaml` (same as `eval.py`). |
+| `--sbatch-args`, `--max-nodes` | Extra sbatch options, and a cap on the nodes used at once (same as `eval.py`). |
+| `--sbatch-log-path` | Job logs go to `<path>/<folder>/<job id>.log` (default `logs/sbatch/judge`). |
+| `--sbatch-wait-time`, `--job-name-prefix` | Seconds between submissions; job names are `<prefix>__<folder>` (default prefix `judge`). |
+| `--fail-on-error` | Stop at the first failed folder (local) or failed submission (sbatch). |
+| `--dry-run` | Write the commands to `dry_run_<timestamp>.sh` (in `--sbatch-log-path` with `--sbatch`, otherwise in the first `--results-path`) without running anything. |
+| `--override`, `--limit`, `--judge-params`, `--batch-size`, `--gpu-mem-utilization`, `--hide-subbatch-progress` | Passed to `judge_vllm.py` (below). `--override` asks for confirmation. |
+
+### judge_vllm.py
+
+`run_judge.py` calls `judge_vllm.py` for you. You can also run it directly on a GPU node, for one or more model folders:
 
 ```bash
 python judge_vllm.py --results-path <results-dir>/model_a <results-dir>/model_b
-
-# debug on a few samples
-python judge_vllm.py --results-path <results-dir>/model_a --limit 50
 ```
 
 | Argument | Meaning |
 | --- | --- |
 | `--results-path` | **Required.** One or more model result folders (containing `samples_*.jsonl` and `results_*.json`). |
 | `--batch-size` | Prompts sent to vLLM at once (default `JUDGE_BATCH_SIZE` = 16384). |
-| `--judge-params` | Decoding parameters for **every** task, e.g. `seed=42,max_tokens=8192,temperature=0`. They replace each registry entry's `judge_params` (no merge). Omit it to use the registry's. |
+| `--judge-params` | Decoding parameters for **every** task, as `key=value` pairs (`seed=42,max_tokens=8192,temperature=0`, values are Python literals) or a JSON object. They replace each registry entry's `judge_params` (no merge). Omit it to use the registry's. |
 | `--tensor-parallel-size` | GPUs used by each judge model (default: all visible GPUs). |
 | `--gpu-mem-utilization` | vLLM GPU memory fraction for the judge (default 0.9). |
 | `--override` | Delete the existing judge outputs and judged results before judging (see "Resuming"). |
-| `--limit` | Judge only the first N samples overall (across all folders and tasks). Debugging only. |
+| `--limit` | Judge only the first N samples of each task in each folder. Debugging only. |
 | `--hide-subbatch-progress` | Hide vLLM's per-batch progress bar. |
 | `--judge-model-name` | Fallback judge (default `DEFAULT_JUDGE`). Tasks without a registry entry are skipped, so in practice the registry decides the judge. |
 
@@ -144,4 +185,4 @@ Order matters: `*_gen` sits above `mmlu_pro*`, `*gsm8k*` and the rest, so any ta
    },
    ```
 
-5. **Check:** make sure the task name in `samples_<task>_<timestamp>.jsonl` matches your pattern and no earlier one (`get_task_entry("<task>")["benchmark"]`), then run `judge_vllm.py` with `--limit` on one folder.
+5. **Check:** make sure the task name in `samples_<task>_<timestamp>.jsonl` matches your pattern and no earlier one (`get_task_entry("<task>")["benchmark"]`), then run `run_judge.py --limit 20` on one folder.

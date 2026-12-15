@@ -11,9 +11,7 @@ Notes
 * Each judge's output is saved under each model's dir as `judge__[JUDGE_NAME]/samples_*.jsonl`
   (resumable per judge). Final scores are written to a single `results_*_judged.json`.
 """
-import re
-import gc
-import math
+import ast
 import json
 import torch
 import shutil
@@ -150,7 +148,8 @@ def main(args):
 
     if len(frames) == 0:
         logger.warning("No judgeable samples found.")
-    
+        return
+
     in_df = pd.concat(frames, ignore_index=True)
     in_df["judge_model"] = in_df["taskname"].apply(
         lambda t: get_task_entry(t, default_judge)["judge"]
@@ -159,10 +158,10 @@ def main(args):
         lambda t: json.dumps(get_task_entry(t, default_judge).get("metadata", {}), sort_keys=True)
     )
     if args.limit:
-        in_df = in_df.iloc[:args.limit]
+        in_df = in_df.groupby(["filepath", "taskname"], sort=False).head(args.limit).reset_index(drop=True)
         logger.info(
             f"--limit flag set, only judging the first {args.limit} samples "
-            f"of each sub-task of each benchmark!"
+            f"of each task in each folder!"
         )
 
     # ── 2. judge each distinct judge model in turn ────────────────────────────
@@ -244,7 +243,7 @@ def main(args):
                 continue
             judge_model = task_entry["judge"]
             judge_out_foldername = JUDGE_PREFIX + judge_model.split("/")[-1]
-            judge_out_filepaths = list(
+            judge_out_filepaths = sorted(
                 (model_dir / judge_out_foldername).glob(f"samples_{taskname}_[0-9]*.jsonl")
             )
             if len(judge_out_filepaths) == 0:
@@ -281,6 +280,41 @@ def main(args):
 
 
 
+def parse_judge_params(text: str) -> dict:
+    """'seed=42,max_tokens=8192,temperature=0' or a JSON object -> dict.
+    Values are Python literals; commas inside brackets/quotes don't split pairs."""
+    text = text.strip()
+    if text.startswith("{"):
+        return json.loads(text)
+    pairs, depth, quote, current = [], 0, None, ""
+    for ch in text:
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            pairs.append(current)
+            current = ""
+            continue
+        current += ch
+    pairs.append(current)
+    params = {}
+    for pair in filter(str.strip, pairs):
+        key, sep, value = pair.partition("=")
+        if not sep:
+            raise ValueError(f"`--judge-params`: expected key=value, got `{pair.strip()}`")
+        value = value.strip()
+        try:
+            params[key.strip()] = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            params[key.strip()] = value  # bare string, e.g. stop=END
+    return params
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -302,8 +336,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--judge-params", type=str, default=None,
         help=(
-            "JSON string of decoding parameters (e.g. seed=42, temperature=0)"
-            f"(default: None)"
+            "Decoding parameters for every task, as key=value pairs "
+            "(e.g. 'seed=42,max_tokens=8192,temperature=0') or a JSON object "
+            "(default: each registry entry's judge_params)"
         )
     )
     parser.add_argument(
@@ -333,8 +368,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # parse the judge decoding parameters (if provided as a string)
     if args.judge_params and isinstance(args.judge_params, str):
-        args.judge_params = {
-            param.split('=')[0].strip(): eval(param.split('=')[1].strip())
-            for param in args.judge_params.split(',')
-        }
+        args.judge_params = parse_judge_params(args.judge_params)
     main(args)
