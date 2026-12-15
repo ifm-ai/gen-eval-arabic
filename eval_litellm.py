@@ -7,24 +7,22 @@ doesn't pay for requests that already succeeded. A model's tasks run one after
 another in one Slurm job (a failed task doesn't stop the next ones);
 --task-per-job submits one job per task instead.
 """
-import os
 import json
 import shlex
 import subprocess
 from pathlib import Path
 from argparse import ArgumentParser
 
-import yaml
 from lm_eval.tasks import TaskManager
 
 from configs import (
-    DEFAULT_HARNESS, SEED, LM_EVAL_VERBOSITY, SBATCH_LOG_PATH, SBATCH_WAIT_TIME,
+    BENCHMARKS_DIR, DEFAULT_HARNESS, SEED, LM_EVAL_VERBOSITY, SBATCH_LOG_PATH, SBATCH_WAIT_TIME,
     LITELLM_BACKEND, LITELLM_NUM_CONCURRENT, LITELLM_MAX_RETRIES, LITELLM_TIMEOUT,
     LITELLM_GEN_ARGS, LITELLM_MAX_GEN_TOKS,
 )
 from helpers import (
-    create_eval_cmd, create_scorer_cmds, get_remaining_tasks, get_task_metadata,
-    set_environment_variables, write_dry_run,
+    abs_path, credentials_export_error, create_eval_cmd, create_scorer_cmds, get_remaining_tasks, get_task_metadata,
+    load_credentials, set_environment_variables, write_dry_run,
 )
 from slurm import (
     create_sbatch_cmd, get_active_slurm_job_names, resolve_slurm_config, submit_sbatch_jobs,
@@ -36,25 +34,6 @@ from logger import logger
 # true. It defaults to true for `openai/` models; set it in the credentials file
 # (or the environment) to override.
 OPENAI_RESPONSES_ENV = "LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES"
-
-
-def load_credentials(filepath):
-    """Load a flat YAML mapping (API keys, provider settings) into os.environ, never logging values."""
-    filepath = Path(filepath)
-    try:
-        with filepath.open("r", encoding="utf-8") as f:
-            values = yaml.safe_load(f)
-    except FileNotFoundError:
-        raise FileNotFoundError(f"Credentials file not found at: `{filepath}`") from None
-    if not isinstance(values, dict) or not values:
-        raise ValueError(f"Credentials file `{filepath}` must contain a non-empty YAML mapping")
-    for key, value in values.items():
-        if not isinstance(key, str) or not key:
-            raise ValueError(f"Credentials file `{filepath}`: every key must be a non-empty string")
-        if value is None or isinstance(value, (dict, list)):
-            raise ValueError(f"Credentials file `{filepath}`: `{key}` must have a scalar, non-null value")
-        os.environ[key] = str(value)
-    logger.info(f"Loaded {len(values)} variable(s) from `{filepath}`: {', '.join(values)}")
 
 
 def get_results_path(model, results_root):
@@ -266,11 +245,18 @@ if __name__ == "__main__":
         help="Tasks to evaluate (space-separated), or `all`/`english`/`arabic`. Only lm-eval tasks run."
     )
     parser.add_argument(
-        "--include-path", type=str, default=None,
+        "--include-path", type=lambda p: str(abs_path(p)), default=None,
         help="Additional directory with external task configs, passed to lm-eval as --include_path."
     )
     parser.add_argument(
-        "--results-path", type=Path, required=True,
+        "--benchmark-path", type=abs_path, default=BENCHMARKS_DIR,
+        help=(
+            "Directory with the local benchmark data; every harness command runs from it, so "
+            f"tasks read their data relative to it (default: {BENCHMARKS_DIR})."
+        )
+    )
+    parser.add_argument(
+        "--results-path", type=abs_path, required=True,
         help="Path to store evaluation results (one folder per model)."
     )
     parser.add_argument("--override", action="store_true", help="Override existing results if they exist.")
@@ -347,7 +333,7 @@ if __name__ == "__main__":
         help="Cap on the nodes your jobs may use at once (default: the cluster profile's `max_nodes`)."
     )
     parser.add_argument(
-        "--sbatch-log-path", type=Path, default=SBATCH_LOG_PATH,
+        "--sbatch-log-path", type=abs_path, default=SBATCH_LOG_PATH,
         help=f"Path to store sbatch logs (default: {SBATCH_LOG_PATH})."
     )
     parser.add_argument(
@@ -409,10 +395,6 @@ if __name__ == "__main__":
             parser.error("`--sbatch` requires `--cluster <name>` (a profile from clusters.yaml)")
         args.gpu_per_job = 0  # API jobs never request GPUs
         args.slurm = resolve_slurm_config(args)
-        export = str(args.slurm.options.get("export", "ALL"))
-        if not export.upper().startswith("ALL"):
-            parser.error(
-                f"sbatch `--export={export}` would keep the API keys from reaching the jobs; "
-                "remove it (the default exports the environment)"
-            )
+        if error := credentials_export_error(args.slurm):
+            parser.error(error)
     main(args)

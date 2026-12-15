@@ -33,6 +33,10 @@ THINKING_CLOSING_TAGS = (
     r"</mm:think>|"
     r"to=user<\|message\|>"
 )
+# Benchmark data (gitignored): eval.py runs every harness command from this directory, so
+# tasks read their data through paths relative to it (override with --benchmark-path)
+BENCHMARKS_DIR = ROOT_DIR / "local_benchmarks"
+
 # SBATCH Configuration
 SBATCH_WAIT_TIME = 5
 SBATCH_LOG_PATH = ROOT_DIR / "logs" / "sbatch"
@@ -146,7 +150,7 @@ AR_TASKS = [
     "alyah-emirati-benchmark_gen",
     "arabic_cuisine_gen",
     "medarabench_gen",
-    "arabic_linguistic_gen",
+    "arabic_linguistics_gen",
     # "mmlu_pro_ar_zeroshot", #!Recently added
     
     ###################### AR_FACTUALITY_GEN ######################

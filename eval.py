@@ -269,7 +269,7 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
-        "--include-path", type=str, default=None,
+        "--include-path", type=lambda p: str(abs_path(p)), default=None,
         help=(
             "Additional directory with external task configs. Used to resolve "
             "--tasks and passed to lm-eval as --include_path (ignored by mt-eval tasks)."
@@ -284,7 +284,22 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        "--results-path", type=Path, required=True,
+        "--credentials-path", type=abs_path, default=None,
+        help=(
+            "Flat YAML mapping of environment variables (e.g. HF_TOKEN), exported before any "
+            "command runs; local commands and sbatch jobs inherit them, so values never appear "
+            "in a command, a dry-run file or a log."
+        )
+    )
+    parser.add_argument(
+        "--benchmark-path", type=abs_path, default=BENCHMARKS_DIR,
+        help=(
+            "Directory with the local benchmark data; every harness command runs from it, so "
+            f"tasks read their data relative to it (default: {BENCHMARKS_DIR})."
+        )
+    )
+    parser.add_argument(
+        "--results-path", type=abs_path, required=True,
         help=f"Path to store evaluation results."
     )
     parser.add_argument(
@@ -443,7 +458,7 @@ if __name__ == "__main__":
         )
     )
     parser.add_argument(
-        "--sbatch-log-path", type=Path, default=None,
+        "--sbatch-log-path", type=abs_path, default=None,
         help=f"Path to store sbatch logs (default: {SBATCH_LOG_PATH})"
     )
     parser.add_argument(
@@ -518,6 +533,12 @@ if __name__ == "__main__":
             parser.error("`--sbatch` requires `--cluster <name>` (a profile from clusters.yaml)")
         # job layout (nodes, GPUs per node, Ray), sbatch options and node list
         args.slurm = resolve_slurm_config(args)
+        if args.credentials_path is not None and (error := credentials_export_error(args.slurm)):
+            parser.error(error)
+
+    # credentials go into this process's environment, which every command inherits
+    if args.credentials_path is not None:
+        load_credentials(args.credentials_path)
 
     #! ANWAR: commented this condition on 20th of August 2026
     # if args.profile == "optimized" and not args.task_per_job:

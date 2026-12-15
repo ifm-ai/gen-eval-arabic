@@ -1,10 +1,13 @@
 """
 Helper functions for the evaluation scripts.
 """
+import os
 import re
 import json
 import shlex
 from pathlib import Path
+
+import yaml
 from datetime import datetime
 from collections import defaultdict
 from lm_eval.tasks.manager import Kind
@@ -13,6 +16,54 @@ from fnmatch import fnmatch, fnmatchcase
 from configs import *
 from logger import logger
 from slurm import RAY_ENV_PREFIX
+
+
+def load_credentials(filepath):
+    """Load a flat YAML mapping (API keys, provider settings) into os.environ, never logging values."""
+    filepath = Path(filepath)
+    try:
+        with filepath.open("r", encoding="utf-8") as f:
+            values = yaml.safe_load(f)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Credentials file not found at: `{filepath}`") from None
+    if not isinstance(values, dict) or not values:
+        raise ValueError(f"Credentials file `{filepath}` must contain a non-empty YAML mapping")
+    for key, value in values.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"Credentials file `{filepath}`: every key must be a non-empty string")
+        if value is None or isinstance(value, (dict, list)):
+            raise ValueError(f"Credentials file `{filepath}`: `{key}` must have a scalar, non-null value")
+        os.environ[key] = str(value)
+    logger.info(f"Loaded {len(values)} variable(s) from `{filepath}`: {', '.join(values)}")
+
+
+def credentials_export_error(slurm_config):
+    """Why sbatch jobs would not see the loaded credentials, or None: they reach a job only
+    through the exported submitting environment (sbatch's default `--export=ALL`)."""
+    export = str(slurm_config.options.get("export", "ALL"))
+    if not export.upper().startswith("ALL"):
+        return (
+            f"sbatch `--export={export}` would keep the credentials from reaching the jobs; "
+            "remove it (the default exports the environment)"
+        )
+    return None
+
+
+def abs_path(path):
+    """argparse type for path flags: harness commands run from the benchmarks directory, so a
+    relative path is resolved here, against the directory eval.py is run from."""
+    return Path(path).expanduser().resolve()
+
+
+def benchmark_dir(args):
+    """The directory harness commands run from (--benchmark-path, default BENCHMARKS_DIR)."""
+    path = getattr(args, "benchmark_path", None) or BENCHMARKS_DIR
+    if not path.is_dir():
+        if path != BENCHMARKS_DIR:
+            raise SystemExit(f"--benchmark-path `{path}` is not a directory")
+        logger.warning(f"Creating the default benchmarks directory `{path}` (empty).")
+        path.mkdir(parents=True)
+    return path
 
 
 def set_environment_variables(args):
@@ -37,6 +88,8 @@ def set_environment_variables(args):
             f'export {key}="{_escape_double_quotes(value)}"'
             for key, value in slurm_config.env.items()
         )
+    # last: run the harness from the benchmarks dir, where tasks read their data
+    env_variables.append(f"cd {shlex.quote(str(benchmark_dir(args)))}")
     return ' && '.join(env_variables)
 
 
