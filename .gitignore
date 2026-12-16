@@ -219,3 +219,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+api_keys.yaml
+clusters.yaml
+
+# local benchmark data (configs.BENCHMARKS_DIR)
+local_benchmarks
