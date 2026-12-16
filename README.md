@@ -42,7 +42,7 @@
 
 5. Install the vllm nightly build:
   ```bash
-  $ uv pip install "vllm==0.28.1rc1.dev601+g719284fe1"
+  $ uv pip install "vllm==0.28.1rc1.dev601+g719284fe1" --extra-index-url https://wheels.vllm.ai/719284fe158f1be8a9dd92953295fc9d49015730
   ```
 
 
@@ -198,7 +198,7 @@ python eval_litellm.py --models gemini/gemini-3.8-flash --tasks all \
 - **Request logging:** `--log-requests first` logs the first request of each task as a curl command (URL, headers with the API key masked, JSON body) as LiteLLM sends it to the provider, after its param mapping; `--log-requests all` logs every request (large logs: full prompts). Off by default. It's a model arg, so it doesn't change the cache. Don't use `litellm_request_debug=true` in `--gen-args` for this: LiteLLM drops it on the Responses API route used for `openai/` models.
 - **OpenAI:** for `openai/` models the job sets `LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=true`, which makes LiteLLM use OpenAI's Responses API. Put `LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES: "false"` in the credentials file to use Chat Completions instead.
 - **Slurm and dry runs** work as in `eval.py` (`--cluster`, `--sbatch-args`, `--max-nodes`, `--dry-run`). A profile with `gpus_per_node: 0` requests no GPUs; set its CPUs and memory with `cpus-per-task` and `mem` in its `sbatch` options (see `<cpu-cluster-name>` in `clusters.example.yaml`).
-- **Requires** the `litellm` package in the environment (`pip install "litellm>=1.60,<1.85"`).
+- **Requires** the `litellm` package, which is pinned in `requirements.txt`.
 
 ## Merge Results
 
