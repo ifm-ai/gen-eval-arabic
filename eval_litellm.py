@@ -22,7 +22,7 @@ from configs import (
 )
 from helpers import (
     abs_path, credentials_export_error, create_eval_cmd, create_scorer_cmds, get_remaining_tasks, get_task_metadata,
-    load_credentials, set_environment_variables, write_dry_run,
+    load_credentials, resolve_venv, set_environment_variables, write_dry_run,
 )
 from slurm import (
     create_sbatch_cmd, get_active_slurm_job_names, resolve_slurm_config, submit_sbatch_jobs,
@@ -317,6 +317,14 @@ if __name__ == "__main__":
         help="Submit one sbatch job per (model, task) instead of one job per model."
     )
     parser.add_argument(
+        "--venv", type=abs_path, default=None,
+        help=(
+            "Virtual env activated before the evaluation. With --sbatch it defaults to EVAL_VENV in "
+            "configs.py, and one of the two is required. Local runs use the active environment "
+            "unless this is passed."
+        )
+    )
+    parser.add_argument(
         "--sbatch", action="store_true",
         help="Submit Slurm jobs instead of running locally (requires --cluster; no GPUs are requested)."
     )
@@ -359,6 +367,10 @@ if __name__ == "__main__":
         args.include_path = str(Path(args.include_path).resolve())
         if not Path(args.include_path).is_dir():
             parser.error(f"`--include-path` is not a directory: `{args.include_path}`")
+    try:
+        args.venv = resolve_venv(args)
+    except ValueError as e:
+        parser.error(str(e))
     if args.num_concurrent <= 0:
         parser.error("`--num-concurrent` must be positive")
     if args.max_retries < 0:

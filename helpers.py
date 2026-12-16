@@ -66,6 +66,21 @@ def benchmark_dir(args):
     return path
 
 
+def resolve_venv(args):
+    """The virtual env a run activates, or None for the active environment: --venv, else
+    EVAL_VENV for sbatch jobs, which must have one. Raises ValueError if it is missing."""
+    venv = args.venv
+    if args.sbatch and venv is None:
+        if not EVAL_VENV:
+            raise ValueError(
+                "`--sbatch` requires a virtual env: pass `--venv <path>` or set `EVAL_VENV` in configs.py"
+            )
+        venv = abs_path(EVAL_VENV)
+    if venv is not None and not (venv / "bin" / "activate").is_file():
+        raise ValueError(f"not a virtual env (no bin/activate): `{venv}`")
+    return venv
+
+
 def set_environment_variables(args):
     logger.info("Setting environment variables...")
     repo_root = Path(__file__).resolve().parent
@@ -88,6 +103,11 @@ def set_environment_variables(args):
             f'export {key}="{_escape_double_quotes(value)}"'
             for key, value in slurm_config.env.items()
         )
+    # after the setup lines, so a `module load` there can't put another python first
+    venv = getattr(args, "venv", None)
+    if venv is not None:
+        # `.`, not `source`: sbatch --wrap runs the command with /bin/sh
+        env_variables.append(f". {shlex.quote(str(venv / 'bin' / 'activate'))}")
     # last: run the harness from the benchmarks dir, where tasks read their data
     env_variables.append(f"cd {shlex.quote(str(benchmark_dir(args)))}")
     return ' && '.join(env_variables)

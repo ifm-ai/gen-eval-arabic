@@ -81,10 +81,10 @@ python eval.py --instruct google/gemma-4-E2B-it --tasks gsm8k-zeroshot --limit 1
 python eval.py --dummy --tasks gsm8k-zeroshot --limit 10 --results-path <dir>
 
 # Submit jobs with sbatch on a cluster profile from clusters.yaml (see "Running on Slurm")
-python eval.py --instruct --tasks all --results-path <dir> --sbatch --cluster <gpu-cluster-name> --gpu-per-job 1
+python eval.py --instruct --tasks all --results-path <dir> --sbatch --cluster <gpu-cluster-name> --venv <path-to-venv> --gpu-per-job 1
 
 # Check the commands first: write them to a file, run/submit nothing
-python eval.py --instruct --tasks all --results-path <dir> --sbatch --cluster <gpu-cluster-name> --dry-run
+python eval.py --instruct --tasks all --results-path <dir> --sbatch --cluster <gpu-cluster-name> --venv <path-to-venv> --dry-run
 ```
 
 Important notes:
@@ -165,6 +165,7 @@ clusters:
       exclude: "<node-03>"              # these nodes are never used
 ```
 
+- **Virtual env:** every job activates `--venv <path>`, or `EVAL_VENV` from `configs.py` (empty by default) when it isn't passed; with neither, `--sbatch` stops with an error. Local runs use the active environment unless you pass `--venv`, and ignore `EVAL_VENV`.
 - **Extra sbatch options:** `--sbatch-args="--time=04:00:00 --qos=normal"` takes native sbatch syntax and overrides the profile's `sbatch` values. Pass it with `=` so the leading `--` isn't read as an `eval.py` flag.
 - **Set by the pipeline, can't be passed:** `nodes`, `ntasks`, `gres`, `gpus*`, `cpus-per-gpu`, `job-name`, `output`, `error`, `wrap`, `parsable`, `nodelist`. `cpus-per-task` and the memory options can be overridden; an explicit `cpus-per-task` larger than the node's CPUs is an error.
 - **GPUs and Ray:** a job uses `--gpu-per-job` GPUs. If that is more than `gpus_per_node`, the job spans `ceil(gpu_per_job / gpus_per_node)` nodes and runs vLLM through Ray (`srun` + `ray symmetric-run`); otherwise it runs on one node without Ray. The GPUs must split evenly over the nodes (e.g. 16 or 12 GPUs on 8-GPU nodes, but not 9).
@@ -186,7 +187,7 @@ python eval_litellm.py --models openai/gpt-5.6-luna anthropic/claude-haiku-4-5-2
 
 # one CPU-only Slurm job per model (add --task-per-job for one job per task)
 python eval_litellm.py --models gemini/gemini-3.8-flash --tasks all \
-    --credentials-path api_keys.yaml --results-path results/ --sbatch --cluster <cpu-cluster-name>
+    --credentials-path api_keys.yaml --results-path results/ --sbatch --cluster <cpu-cluster-name> --venv <path-to-venv>
 ```
 
 - **Models:** any LiteLLM model id with its provider prefix; there is no model list to update. Results go to `<results-path>/<name after the last />`.
@@ -197,7 +198,7 @@ python eval_litellm.py --models gemini/gemini-3.8-flash --tasks all \
 - **Requests:** `--num-concurrent` (50), `--max-retries` (2) and `--timeout` (300 s) apply to every task.
 - **Request logging:** `--log-requests first` logs the first request of each task as a curl command (URL, headers with the API key masked, JSON body) as LiteLLM sends it to the provider, after its param mapping; `--log-requests all` logs every request (large logs: full prompts). Off by default. It's a model arg, so it doesn't change the cache. Don't use `litellm_request_debug=true` in `--gen-args` for this: LiteLLM drops it on the Responses API route used for `openai/` models.
 - **OpenAI:** for `openai/` models the job sets `LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES=true`, which makes LiteLLM use OpenAI's Responses API. Put `LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES: "false"` in the credentials file to use Chat Completions instead.
-- **Slurm and dry runs** work as in `eval.py` (`--cluster`, `--sbatch-args`, `--max-nodes`, `--dry-run`). A profile with `gpus_per_node: 0` requests no GPUs; set its CPUs and memory with `cpus-per-task` and `mem` in its `sbatch` options (see `<cpu-cluster-name>` in `clusters.example.yaml`).
+- **Slurm and dry runs** work as in `eval.py` (`--venv`, `--cluster`, `--sbatch-args`, `--max-nodes`, `--dry-run`). A profile with `gpus_per_node: 0` requests no GPUs; set its CPUs and memory with `cpus-per-task` and `mem` in its `sbatch` options (see `<cpu-cluster-name>` in `clusters.example.yaml`).
 - **Requires** the `litellm` package, which is pinned in `requirements.txt`.
 
 ## Merge Results
@@ -298,6 +299,7 @@ Main arguments:
 | `--ignore-completion-metadata` | Don't log per-sample completion metadata. |
 | `--online-mode` | Don't set `HF_HUB_OFFLINE=1` (allow HF downloads). |
 | `--lm-eval-verbosity` | Logging level for `lm-eval` (default `DEBUG`). |
+| `--venv` | Virtual env to activate. Required with `--sbatch` unless `EVAL_VENV` is set in `configs.py`; local runs default to the active environment. |
 | `--sbatch` | Submit jobs with Slurm instead of running directly (requires `--cluster`). |
 | `--cluster` | Cluster profile from `clusters.yaml`. |
 | `--sbatch-args` | Extra sbatch options in native syntax, e.g. `--sbatch-args="--time=04:00:00"`. |
@@ -317,7 +319,7 @@ Main arguments:
 What it contains:
 
 - Runtime defaults: seed, temperature, dtype, GPU memory use, `DEFAULT_MAX_GEN_TOKS`, `DEFAULT_MIN_GEN_TOKS`, `DEFAULT_PROFILE`, thinking closing tags, logging levels.
-- Slurm settings: `SBATCH_LOG_PATH`, `SBATCH_WAIT_TIME`, `CLUSTERS_CONFIG_PATH`.
+- Slurm settings: `EVAL_VENV`, `SBATCH_LOG_PATH`, `SBATCH_WAIT_TIME`, `CLUSTERS_CONFIG_PATH`.
 - LiteLLM settings: `LITELLM_*`.
 - Task lists: `EN_TASKS`, `EN_CODING` (part of `EN_TASKS`, and the `coding` domain for `hyperparams.yaml` rules) and `AR_TASKS`. Every task runs for every checkpoint; the mode (`instruct` or `think`) comes from the checkpoint type.
 - Per-task budgets: `TASK_MAX_GEN_TOKS` (tasks not listed use `DEFAULT_MAX_GEN_TOKS`).

@@ -38,6 +38,7 @@ THINKING_CLOSING_TAGS = (
 BENCHMARKS_DIR = ROOT_DIR / "local_benchmarks"
 
 # SBATCH Configuration
+EVAL_VENV = "" # virtual env for eval.py / eval_litellm.py --sbatch jobs when --venv is not passed; local runs ignore it
 SBATCH_WAIT_TIME = 5
 SBATCH_LOG_PATH = ROOT_DIR / "logs" / "sbatch"
 CLUSTERS_CONFIG_PATH = ROOT_DIR / "clusters.yaml"  # Slurm cluster profiles (--cluster)

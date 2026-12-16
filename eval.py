@@ -425,6 +425,14 @@ if __name__ == "__main__":
         help="ignore completion metadata."
     )
     parser.add_argument(
+        "--venv", type=abs_path, default=None,
+        help=(
+            "Virtual env activated before the evaluation. With --sbatch it defaults to EVAL_VENV in "
+            "configs.py, and one of the two is required. Local runs use the active environment "
+            "unless this is passed."
+        )
+    )
+    parser.add_argument(
         "--sbatch", action="store_true",
         help="Run the evaluation using sbatch instead of locally (requires --cluster)."
     )
@@ -515,6 +523,10 @@ if __name__ == "__main__":
             parser.error(f"`--include-path` is not a directory: `{args.include_path}`")
     
     # sanity checks
+    try:
+        args.venv = resolve_venv(args)
+    except ValueError as e:
+        parser.error(str(e))
     if args.min_gen_toks < 1:
         parser.error("`--min-gen-toks` must be at least 1")
     if args.gpu_per_job <= 0:
