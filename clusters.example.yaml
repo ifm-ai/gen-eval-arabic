@@ -4,6 +4,8 @@
 #   gpus_per_node  (required) GPUs on each node; a job needs Ray when --gpu-per-job is larger.
 #                  0 = CPU-only (eval_litellm.py): no --gres, CPUs/memory come from `sbatch`
 #   cpus_per_gpu   --cpus-per-task = GPUs used per node x this, capped to the node's CPUs
+#   max_cpus_per_job  cap on a job's CPUs summed over its nodes, for clusters that limit it: each
+#                  node gets at most this / nodes. An explicit `cpus-per-task` isn't capped
 #   mem_per_gpu    passed as --mem-per-gpu (e.g. <memory>); without it some clusters give a job
 #                  the whole node's memory, so only one job fits per node
 #   max_nodes      default for --max-nodes: the cap on nodes your jobs may use at once
@@ -26,6 +28,7 @@ clusters:
   <gpu-cluster-name>:
     gpus_per_node: <gpus-per-node>
     cpus_per_gpu: <cpus-per-gpu>
+    # max_cpus_per_job: <max-cpus>
     mem_per_gpu: <memory-per-gpu>
     # max_nodes: <max-nodes>
     # setup: []

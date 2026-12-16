@@ -152,6 +152,7 @@ clusters:
   <cluster-name>:
     gpus_per_node: <gpus>     # required
     cpus_per_gpu: <cpus>      # --cpus-per-task = GPUs used per node x this, capped to the node's CPUs
+    max_cpus_per_job: <cpus>  # optional: cap on a job's CPUs over all its nodes (each node gets this / nodes)
     mem_per_gpu: <memory>     # --mem-per-gpu; without it some clusters give a job the whole node's memory
     max_nodes: <n>            # default for --max-nodes
     setup: []                 # shell lines run at the start of every job

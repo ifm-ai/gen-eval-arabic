@@ -21,7 +21,7 @@ from logger import logger
 
 # keys a cluster profile may define (anything else is reported as a typo)
 PROFILE_KEYS = {
-    "gpus_per_node", "cpus_per_gpu", "mem_per_gpu", "max_nodes",
+    "gpus_per_node", "cpus_per_gpu", "max_cpus_per_job", "mem_per_gpu", "max_nodes",
     "setup", "env", "ray_env", "sbatch",
 }
 # sbatch options the pipeline computes per job; they can't be set by the user
@@ -107,6 +107,11 @@ def load_cluster_profile(name, config_path=CLUSTERS_CONFIG_PATH):
             f"Cluster `{name}` must define `gpus_per_node` as a non-negative integer "
             "(0 for a CPU-only cluster)"
         )
+    max_cpus = profile.get("max_cpus_per_job")
+    if max_cpus is not None and (
+        not isinstance(max_cpus, int) or isinstance(max_cpus, bool) or max_cpus <= 0
+    ):
+        raise ValueError(f"Cluster `{name}`: `max_cpus_per_job` must be a positive integer")
     return profile
 
 
@@ -271,7 +276,8 @@ def resolve_nodelist(nodes_info, allowed_nodes, exclude, max_nodes, nodes_per_jo
 def resolve_cpus_per_task(options, profile, layout, node_cpus):
     """
     --cpus-per-task = GPUs per node used x `cpus_per_gpu`, capped to the
-    smallest candidate node's CPUs. An explicit value that doesn't fit is an error.
+    smallest candidate node's CPUs and to the node's share of `max_cpus_per_job`.
+    An explicit value is only checked against the node's CPUs.
     """
     if "cpus-per-task" in options:
         cpus = int(options["cpus-per-task"])
@@ -291,6 +297,17 @@ def resolve_cpus_per_task(options, profile, layout, node_cpus):
             f"{node_cpus} CPUs per node; capping `cpus-per-task` to {node_cpus}."
         )
         cpus = node_cpus
+    # some clusters cap a job's CPUs summed over all its nodes
+    max_cpus = profile.get("max_cpus_per_job")
+    if max_cpus and cpus * layout.nodes > max_cpus:
+        capped = max_cpus // layout.nodes
+        if capped == 0:
+            raise ValueError(f"`max_cpus_per_job={max_cpus}` is below one CPU for each of the job's {layout.nodes} nodes")
+        logger.warning(
+            f"{layout.nodes} node(s) x {cpus} CPUs = {cpus * layout.nodes} CPUs exceeds "
+            f"max_cpus_per_job={max_cpus}; lowering `cpus-per-task` to {capped}."
+        )
+        cpus = capped
     return cpus
 
 
