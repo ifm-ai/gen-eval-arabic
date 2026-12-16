@@ -10,13 +10,13 @@ Each folder gets one command:
 Examples
 --------
 # every model folder under a results dir, one sbatch job each
-python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name>
+python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --venv <path-to-venv>
 
 # one folder, locally, first 20 samples of each task (debug)
 python run_judge.py --results-path <results-dir>/<model_dir> --limit 20
 
 # see the commands without running anything
-python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --dry-run
+python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --venv <path-to-venv> --dry-run
 """
 import json
 import shlex
@@ -121,7 +121,7 @@ def filter_model_dirs(model_dirs, max_age_days):
 # Commands
 # ═════════════════════════════════════════════════════════════════════════════
 def get_environment_command(args):
-    """Shell lines run before every folder's command: cluster setup, the judge venv,
+    """Shell lines run before every folder's command: cluster setup, the venv if any,
     exported variables, then cd to the repo (judge_vllm.py imports from it)."""
     lines = ["umask 002"]
     slurm_config = getattr(args, "slurm", None)
@@ -256,8 +256,11 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
-        "--venv", type=str, default=str(JUDGE_VENV),
-        help=f"Virtual env activated before judging; pass '' to use the current one (default: {JUDGE_VENV})",
+        "--venv", type=str, default=None,
+        help=(
+            "Virtual env activated before judging. With --sbatch it defaults to JUDGE_VENV in configs.py, "
+            "and one of the two is required. Local runs use the active environment unless this is passed."
+        ),
     )
     parser.add_argument(
         "--online-mode", action="store_true",
@@ -332,6 +335,10 @@ if __name__ == "__main__":
         parser.error("`--max-age-days` must be positive")
     if args.limit is not None and args.limit <= 0:
         parser.error("`--limit` must be positive")
+    if args.sbatch and not args.venv:
+        args.venv = JUDGE_VENV
+        if not args.venv:
+            parser.error("`--sbatch` requires a virtual env: pass `--venv <path>` or set `JUDGE_VENV` in configs.py")
     if args.venv and not (Path(args.venv) / "bin" / "activate").is_file():
         parser.error(f"`--venv`: no bin/activate in `{args.venv}`")
 

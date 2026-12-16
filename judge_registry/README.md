@@ -14,16 +14,16 @@ Use `run_judge.py` (repo root). It finds the model result folders, then for each
 
 ```bash
 # every model folder under a results dir, one sbatch job each (2 GPUs per job)
-python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name>
+python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --venv <path-to-venv>
 
 # merge each folder's results_*.json files first, then judge
-python run_judge.py --results-path <results-dir> --merge-first --sbatch --cluster <cluster-name>
+python run_judge.py --results-path <results-dir> --merge-first --sbatch --cluster <cluster-name> --venv <path-to-venv>
 
 # debug: one folder, locally (on a GPU node), first 20 samples of each task
 python run_judge.py --results-path <results-dir>/<model_dir> --limit 20
 
 # print the commands only (written to dry_run_<timestamp>.sh)
-python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --dry-run
+python run_judge.py --results-path <results-dir> --sbatch --cluster <cluster-name> --venv <path-to-venv> --dry-run
 ```
 
 `--results-path` takes model folders (those containing `samples_*.jsonl`) or parent folders, whose direct sub-folders with `samples_*.jsonl` are judged. A folder is skipped when the checkpoint named in its `results_*.json` matches `BLACKLIST_CHECKPOINTS`, when `--max-age-days` is set and none of its `samples_*.jsonl` file names have a timestamp within that many days, and (with `--sbatch`) when a job with the same name (`judge__<folder>`) is already queued or running.
@@ -34,7 +34,7 @@ Each folder's command:
 2. `judge_vllm.py --results-path <folder> --tensor-parallel-size <gpu-per-job>`, plus any judge options below.
 3. `add_weighted_average_keys.py <folder>`
 
-Before these, the command activates the judge's virtual env (`--venv`, default `JUDGE_VENV` in `configs.py`), sets `HF_HUB_OFFLINE=1` (unless you pass `--online-mode`), and `cd`s to the repo. With `--sbatch`, it also runs the cluster profile's `setup` lines and exports its `env` (from `clusters.yaml`). All judge models must already be in the HF cache.
+Local runs use the active environment, or `--venv <path>` if you pass it. With `--sbatch`, a virtual env is required: `--venv <path>`, or `JUDGE_VENV` in `configs.py` (empty by default); without either, `run_judge.py` stops with an error. Before the steps above, the command activates that env (if any), sets `HF_HUB_OFFLINE=1` (unless you pass `--online-mode`), and `cd`s to the repo. With `--sbatch`, it also runs the cluster profile's `setup` lines and exports its `env` (from `clusters.yaml`). All judge models must already be in the HF cache.
 
 | `run_judge.py` argument | Meaning |
 | --- | --- |
@@ -42,7 +42,7 @@ Before these, the command activates the judge's virtual env (`--venv`, default `
 | `--merge-first` | Run `merge_results.py` on each folder before judging. Off by default. |
 | `--gpu-per-job` | GPUs per judge run, used as vLLM's tensor-parallel size (default `JUDGE_GPU_PER_JOB` = 2). Must fit on one node. |
 | `--max-age-days` | Skip folders with no samples generated in the last N days (default: no filter). |
-| `--venv` | Virtual env to activate (default `JUDGE_VENV`). `''` uses the current environment. |
+| `--venv` | Virtual env to activate first. Required with `--sbatch` unless `JUDGE_VENV` is set in `configs.py`. Local runs default to the active environment and ignore `JUDGE_VENV`. |
 | `--online-mode` | Don't set `HF_HUB_OFFLINE=1`. |
 | `--sbatch`, `--cluster` | Submit one job per folder, using a profile from `clusters.yaml` (same as `eval.py`). |
 | `--sbatch-args`, `--max-nodes` | Extra sbatch options, and a cap on the nodes used at once (same as `eval.py`). |
