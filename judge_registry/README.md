@@ -153,7 +153,7 @@ Current entries, in match order:
 | `harmbench*` | `harmbench_prompt` | `MCQJudgeOutputSchema` | `gemma-4-26B-A4B-it` | `safety_scorer` |
 | `alrage` | `alrage_judge_prompt` | `ALRAGEJudgeOutputSchema` | `gemma-4-31B-it` | `alrage_scorer` |
 
-All judge models are `google/...`. The `representative*` and `hard*` entries (human-preference judging with `humanpref_prompt`) are commented out.
+Tasks that match no entry keep the scores from evaluation.
 
 Order matters: `*_gen` sits above `mmlu_pro*`, `*gsm8k*` and the rest, so any task whose name ends in `_gen` is judged as a generic MCQ unless an entry above `*_gen` matches it first (as `bbeh*` and `gpqa_diamond_zeroshot_gen` do).
 
