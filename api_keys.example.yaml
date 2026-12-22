@@ -1,0 +1,9 @@
+# Credentials for eval_litellm.py --credentials-path.
+# Copy this file to api_keys.yaml (gitignored) and fill in the providers you use.
+# Every key is exported as an environment variable before the commands run.
+OPENAI_API_KEY: replace-me
+ANTHROPIC_API_KEY: replace-me
+GEMINI_API_KEY: replace-me
+# Optional: LiteLLM routes `openai/` chat calls through the Responses API by
+# default in this pipeline; set "false" to use Chat Completions instead.
+# LITELLM_ROUTE_ALL_CHAT_OPENAI_TO_RESPONSES: "false"

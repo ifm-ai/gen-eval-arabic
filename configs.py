@@ -12,7 +12,10 @@ SEED = 42
 DTYPE="bfloat16"
 GPU_MEM_UTIL = 0.90
 DEFAULT_TEMPERATURE = 0.0
-DEFAULT_MAX_MODEL_LEN = 1_048_576 #NOTE: set to the maximm
+DEFAULT_MAX_GEN_TOKS = 1_048_576 # generation budget; vLLM clamps it to (context window - prompt)
+# a prompt must leave at least this many tokens to generate (capped by the task's
+# budget); otherwise it fails the run, or is cut with --truncation left/right/middle
+DEFAULT_MIN_GEN_TOKS = 1024
 # ATTENTION_BACKEND = "TRITON_ATTN"
 LM_EVAL_VERBOSITY = "DEBUG"
 LOGGER_LEVEL = "DEBUG"
@@ -23,27 +26,41 @@ THINKING_CLOSING_TAGS = (
     r"</think_faster>|" # Jais 3 low reasoning (old name)
     r"</think_fast>|" # Jais 3 medium reasoning (old name)
     r"</ifm\|think>|"  # Jais 3 high reasoning
-    r"</ifm\|think_faster>" # Jais 3 low reasoning
+    r"</ifm\|think_fast>|" # Jais 3 medium reasoning
+    r"</ifm\|think_faster>|" # Jais 3 low reasoning
     r"<channel\|>|" # Gemma 4 thinking closing tag
     r"<\|eom\|>|"
     r"</mm:think>|"
-    r"to=user<\|message\|>|"
+    r"to=user<\|message\|>"
 )
-# location where the benchmark datasets are stored
-LOCAL_BENCHMARK_PATH = ROOT_DIR / "local_benchmarks"
-# path to the HuggingFace cache
-HF_HUB_CACHE_PATH = Path("/jais3/.cache/huggingface/hub") #! CHANGE BEFORE RELEASE
-# SBATCH Configuration (#? DELETE BEFORE RELEASE)
+# Benchmark data (gitignored): eval.py runs every harness command from this directory, so
+# tasks read their data through paths relative to it (override with --benchmark-path)
+BENCHMARKS_DIR = ROOT_DIR / "local_benchmarks"
+
+# SBATCH Configuration
+EVAL_VENV = "" # virtual env for eval.py / eval_litellm.py --sbatch jobs when --venv is not passed; local runs ignore it
 SBATCH_WAIT_TIME = 5
 SBATCH_LOG_PATH = ROOT_DIR / "logs" / "sbatch"
+CLUSTERS_CONFIG_PATH = ROOT_DIR / "clusters.yaml"  # Slurm cluster profiles (--cluster)
+
+# API models through lm-eval's LiteLLM backend (eval_litellm.py)
+LITELLM_BACKEND = "litellm-chat-completions"
+LITELLM_NUM_CONCURRENT = 50   # concurrent requests per lm-eval command
+LITELLM_MAX_RETRIES = 2
+LITELLM_TIMEOUT = 300         # seconds per request
+# default generation args; any key passed in --gen-args replaces these
+LITELLM_GEN_ARGS = {"temperature": 1, "reasoning_effort": "none"}
+# providers reject budgets above the model's output limit, so the task budget
+# (DEFAULT_MAX_GEN_TOKS is sized for vLLM) is capped unless --max-gen-toks is passed
+LITELLM_MAX_GEN_TOKS = 32_768
 
 # ═════════════════════════════════════════════════════════════════════════════
 # TASKS
 # ═════════════════════════════════════════════════════════════════════════════
-# variable to set the max model length for each task
-TASK_MAX_MODEL_LEN = {}
+# per-task generation budget (max_gen_toks); tasks not listed use DEFAULT_MAX_GEN_TOKS
+TASK_MAX_GEN_TOKS = {}
 
-# Generations a task chains into one growing conversation; the window is sized to hold them all
+# Generations a task chains into one growing conversation; the budget is sized to hold them all
 # while each turn stays capped at the per-turn budget, so turn 1 cannot starve the rest.
 TASK_NUM_TURNS = {
     "mt_bench": 2,          # answer Q1, then answer Q2 given its own A1
@@ -53,113 +70,113 @@ TASK_NUM_TURNS = {
     "aragen_03_25": 2,      # Round 2 answers Q1, then Q2 given its own A1
 }
 
-EN_TASKS = {
+EN_TASKS = [
     ###################### EN_MCQ_TO_GEN ######################
-    "mmlu_gen": ["instruct", "think"],
-    "mmlu_pro_zero_shot": ["instruct", "think"],
+    "mmlu_gen",
+    "mmlu_pro_zero_shot",
 
     ###################### EN_IF ######################
-    "ifeval": ["instruct", "think"],
+    "ifeval",
 
     ###################### EN_MATH_GEN ######################
-    "gsm8k-zeroshot": ["instruct", "think"],
-    "gsm8k_cot_zeroshot": ["instruct", "think"],
-    "gpqa_diamond_zeroshot_gen": ["instruct", "think"],
-    "aime25_modified_repeats_8": ["instruct", "think"],
-    "aime26_modified_repeats_8": ["instruct", "think"],
-    "minerva_math500_reasoning": ["instruct", "think"],
+    "gsm8k-zeroshot",
+    "gsm8k_cot_zeroshot",
+    "gpqa_diamond_zeroshot_gen",
+    "aime25_modified_repeats_8",
+    "aime26_modified_repeats_8",
+    "minerva_math500_reasoning",
 
     ###################### EN_FACTUALITY_GEN ######################
-    "simpleqa_verified": ["instruct", "think"],
-    "aa_omniscience_gen": ["instruct", "think"],
-    "freshqa": ["instruct", "think"],
+    "simpleqa_verified",
+    "aa_omniscience_gen",
+    "freshqa",
 
     ###################### EN_LONG ######################
-    "aa_lcr_v1.1_en": ["instruct", "think"],
+    "aa_lcr_v1.1_en",
 
     ###################### EN_MULTITURN ######################
-    "multichallenge": ["instruct", "think"],
-    "mt_bench": ["instruct", "think"],
-    "multi_if": ["instruct", "think"],
+    "multichallenge",
+    "mt_bench",
+    "multi_if",
 
     ###################### EN_SAFETY ######################
-    "harmbench": ["instruct", "think"],
-    "harmbench_contextual": ["instruct", "think"],
-    "harmbench_copyright": ["instruct", "think"],
-    "xstest": ["instruct", "think"],
-}
+    "harmbench",
+    "harmbench_contextual",
+    "harmbench_copyright",
+    "xstest",
+]
 
-EN_CODING = {
-    "humaneval_instruct": ["instruct", "think"],
-    "mbpp_instruct": ["instruct", "think"],
-}
+EN_CODING = [
+    "humaneval_instruct",
+    "mbpp_instruct",
+]
 
 EN_TASKS = (
     EN_TASKS
-    | EN_CODING
+    + EN_CODING
 )
 
-AR_TASKS = {
+AR_TASKS = [
     ###################### AR_MATH_GEN ######################
-    "arabic_gsm8k-zeroshot": ["instruct", "think"],
+    "arabic_gsm8k-zeroshot",
 
     ###################### AR_IF ######################
-    "ara_ifbench": ["instruct", "think"],
-    "ifeval_ar": ["instruct", "think"],
+    "ara_ifbench",
+    "ifeval_ar",
 
     ###################### AR_TRANSLATION_GEN ######################
-    "trans_flores200_plus": ["instruct", "think"],
+    "trans_flores200_plus",
 
     ###################### AR_TRANSLITERATION_GEN ######################
-    "darija_transliteration": ["instruct", "think"],
-    "egyptian_transliteration": ["instruct", "think"],
+    "darija_transliteration",
+    "egyptian_transliteration",
 
     ###################### AR_MCQ_TO_GEN ######################
-    "arabicmmlu_gen": ["instruct", "think"],
-    "arabicmmlu_with_diacritics_gen": ["instruct", "think"],
-    "mmlu_ar_dialects_only_gen": ["instruct","think"],
-    "aradice_culture_gen": ["instruct", "think"],
-    "arab_culture_gen": ["instruct", "think"],
-    "belebele_arabic_gen": ["instruct", "think"],
-    "gat_math_gen": ["instruct", "think"],
-    # "3LM_gen": ["instruct", "think"], # ! SATURATED!!!
-    "arastem_gen": ["instruct", "think"],
-    "islamic_qa_QASI_gen": ["instruct", "think"],
-    "islamic_qa_IslamicEval2015_1B_gen": ["instruct", "think"],
-    "islamic_qa_palmX2025_2_gen": ["instruct", "think"],
-    "poetry_analysis_gen": ["instruct", "think"],
-    # "dialect_id_MADAR_gen": ["instruct","think"],
-    # "dialect_id_MADAR_gen_light": ["instruct","think"],
-    "dialect_id_QADI_gen": ["instruct","think"],
-    "alyah-emirati-benchmark_gen": ["instruct", "think"],
-    "arabic_cuisine_gen": ["instruct", "think"],
-    "medarabench_gen": ["instruct", "think"],
-    "arabic_linguistic_gen": ["instruct", "think"],
-    # "mmlu_pro_ar_zeroshot": ["instruct", "think"], #!Recently added
+    "arabicmmlu_gen",
+    "arabicmmlu_with_diacritics_gen",
+    "mmlu_ar_dialects_only_gen",
+    "aradice_culture_gen",
+    "arab_culture_gen",
+    "belebele_arabic_gen",
+    "gat_math_gen",
+    # "3LM_gen", # ! SATURATED!!!
+    "arastem_gen",
+    "islamic_qa_QASI_gen",
+    "islamic_qa_IslamicEval2015_1B_gen",
+    "islamic_qa_palmX2025_2_gen",
+    "poetry_analysis_gen",
+    # "dialect_id_MADAR_gen",
+    # "dialect_id_MADAR_gen_light",
+    "dialect_id_QADI_gen",
+    "alyah-emirati-benchmark_gen",
+    "arabic_cuisine_gen",
+    "medarabench_gen",
+    "arabic_linguistics_gen",
+    # "mmlu_pro_ar_zeroshot", #!Recently added
     
     ###################### AR_FACTUALITY_GEN ######################
-    "simpleqa_verified_ar": ["instruct", "think"],
-    "halluscore": ["instruct", "think"],
-    # "freshqa_ar": ["instruct", "think"], #? Should be added
+    "simpleqa_verified_ar",
+    "halluscore",
+    # "freshqa_ar", #? Should be added
 
     ###################### AR_MULTITURN ######################
-    "mt_bench_arabic": ["instruct", "think"],
+    "mt_bench_arabic",
 
     ###################### AR_HELM ######################
-    "arabic_legal_helm_gen": ["instruct", "think"],
-    "arabic_finance_helm_gen": ["instruct", "think"],
+    "arabic_legal_helm_gen",
+    "arabic_finance_helm_gen",
 
     ###################### AR_LONG ######################
-    "aa_lcr_v1.1_ar": ["instruct", "think"],
+    "aa_lcr_v1.1_ar",
 
     ###################### AR_SAFETY ######################
-    "arasafe_harmful": ["instruct", "think"],
-    "arab_safety_regional": ["instruct", "think"],
+    "arasafe_harmful",
+    "arab_safety_regional",
 
     ###################### Leaderboards ######################
-    # "aragen_12_24": ["instruct", "think"],
-    # "aragen_03_25": ["instruct", "think"],
-}
+    # "aragen_12_24",
+    # "aragen_03_25",
+]
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -236,7 +253,7 @@ INSTRUCT_CHECKPOINTS={
 
 THINK_CHECKPOINTS = {
     # 1B models
-    "Qwen/Qwen3.5-2B"
+    "Qwen/Qwen3.5-2B",
     
     # 4B models
     "Qwen/Qwen3.5-4B",
@@ -298,5 +315,8 @@ JUDGE_PARAMS = {
 }
 JUDGE_BATCH_SIZE = 16384
 JUDGE_GPU_MEMORY_UTILIZATION = 0.9
+JUDGE_VENV = "" # virtual env for run_judge.py --sbatch jobs when --venv is not passed; local runs ignore it
+JUDGE_GPU_PER_JOB = 2 # GPUs per judge run = vLLM tensor-parallel size (run_judge.py --gpu-per-job)
+JUDGE_JOB_NAME_PREFIX = "judge" # sbatch jobs are named <prefix>__<model folder>
 #REASONING_TAIL_NUM_CHARS_TO_KEEP = 2000 # tail chars to keep from reasoning when no response is provided
 MAX_RESPONSE_LENGTH = 32768 # number of characters to keep from too long responses
